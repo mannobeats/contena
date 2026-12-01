@@ -159,17 +159,26 @@ fn disk_bytes() -> u64 {
         .map_or(0, |sectors| sectors.saturating_mul(512))
 }
 
+/// Runs `program`, which must succeed. What it says goes to the console as it always did, and
+/// the last thing it said is in the error, since that is usually why it failed.
 fn tool(program: &str, arguments: &[&str]) -> Result<()> {
-    let status = Command::new(program)
+    let output = Command::new(program)
         .args(arguments)
         .env("PATH", crate::PATH)
-        .status()
+        .output()
         .doing(format!("run {program}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(Error::Failed(format!("{program} failed ({status})")))
+    let said = [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes));
+    for line in said.iter().flat_map(|text| text.lines()) {
+        log(format_args!("{program}: {line}"));
     }
+    if output.status.success() {
+        return Ok(());
+    }
+    let why = said[1].lines().rev().map(str::trim).find(|line| !line.is_empty());
+    Err(Error::Failed(match why {
+        Some(why) => format!("{program} failed ({}): {why}", output.status),
+        None => format!("{program} failed ({})", output.status),
+    }))
 }
 
 /// Ends whatever still runs, puts the data disk away cleanly and cuts the power.

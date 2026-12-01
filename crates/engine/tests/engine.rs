@@ -596,7 +596,12 @@ async fn stopping_an_engine_that_answers_nobody_ends_it() -> Outcome {
     engine.start().await?;
     let (pid, helper) = processes(engine.home())?;
     signal(pid, "STOP")?;
-    let stopped = engine.stop().await;
+    // Its own limit of 80 s for the stop, then 5 s for each of three signals.
+    let Ok(stopped) = tokio::time::timeout(Duration::from_secs(110), engine.stop()).await else {
+        let _ = signal(pid, "KILL");
+        let _ = signal(helper, "KILL");
+        return Err("stopping an engine that answers nobody never ended".into());
+    };
     both_end(pid, helper, Duration::from_secs(15)).await?;
     stopped?;
     Ok(())

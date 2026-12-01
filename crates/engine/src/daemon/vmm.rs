@@ -126,6 +126,9 @@ type Waiting = HashMap<u64, oneshot::Sender<Result<OwnedFd>>>;
 struct Link {
     socket: UnixStream,
     writing: tokio::sync::Mutex<()>,
+    /// Set when a request was cut off part way: the helper would read what follows as the rest
+    /// of it, so nothing more is sent.
+    broken: std::sync::atomic::AtomicBool,
     /// `None` once the helper is gone, so a late `connect` fails instead of waiting forever.
     waiting: Mutex<Option<Waiting>>,
     next: AtomicU64,
@@ -191,6 +194,8 @@ pub(crate) struct Vmm {
     accepted: Mutex<Option<mpsc::UnboundedReceiver<Connection>>>,
     changes: Mutex<Option<mpsc::UnboundedReceiver<Vec<FileEvent>>>>,
     tasks: [JoinHandle<()>; 3],
+    /// The helper's process ID, in [`RUNNING`] until the helper is gone.
+    pid: Option<u32>,
 }
 
 impl Drop for Vmm {
@@ -198,7 +203,15 @@ impl Drop for Vmm {
         for task in &self.tasks {
             task.abort();
         }
+        // The helper is killed with the task that waited for it, which can no longer say so.
+        forget(self.pid);
     }
+}
+
+/// Takes a helper that ended off [`RUNNING`], so its process ID, which the system may hand to
+/// another process, is never signalled.
+fn forget(pid: Option<u32>) {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner).retain(|&running| Some(running) != pid);
 }
 
 impl Vmm {
@@ -220,6 +233,7 @@ impl Vmm {
         let link = Arc::new(Link {
             socket: UnixStream::from_std(ours)?,
             writing: tokio::sync::Mutex::new(()),
+            broken: std::sync::atomic::AtomicBool::new(false),
             waiting: Mutex::new(Some(Waiting::new())),
             next: AtomicU64::new(1),
         });
@@ -232,10 +246,7 @@ impl Vmm {
         let reading = tokio::spawn(read(Arc::clone(&link), events));
         let exiting = tokio::spawn(async move {
             let status = child.wait().await;
-            RUNNING
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .retain(|&running| Some(running) != pid);
+            forget(pid);
             // The helper says why it stops before it exits; this only speaks when it couldn't.
             set_power.send_if_modified(|power| {
                 let already_off = matches!(power, Power::Off(_));
@@ -258,7 +269,8 @@ impl Vmm {
         });
         let accepted = Mutex::new(Some(accepted));
         let tasks = [reading, exiting, releasing];
-        Ok(Self { link, power, released, accepted, changes: Mutex::new(Some(file_events)), tasks })
+        let file_events = Mutex::new(Some(file_events));
+        Ok(Self { link, power, released, accepted, changes: file_events, tasks, pid })
     }
 
     /// What the Mac reports about the watched folders, a batch at a time, oldest first. There is
@@ -309,22 +321,21 @@ impl Vmm {
             self.link.send(&Request::Connect { id, port }).await?;
             answered.await.map_err(|_| Error::Stopped)?
         };
-        let Ok(descriptor) = tokio::time::timeout(HELPER_PATIENCE, asked).await else {
-            self.link
-                .waiting
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_mut()
-                .map(|waiting| waiting.remove(&id));
+        let descriptor = tokio::time::timeout(HELPER_PATIENCE, asked).await.unwrap_or_else(|_| {
             tracing::warn!(
                 port,
                 "the VM helper didn't hand over a connection within {HELPER_PATIENCE:?}"
             );
-            return Err(Error::Engine(format!(
+            Err(Error::Engine(format!(
                 "The VM helper didn't open a connection to the guest within {} seconds.",
                 HELPER_PATIENCE.as_secs()
-            )));
-        };
+            )))
+        });
+        if descriptor.is_err() {
+            // An answer that comes after all is dropped, and its descriptor closed with it.
+            let mut waiting = self.link.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.as_mut().map(|waiting| waiting.remove(&id));
+        }
         Ok(Connection::new(descriptor?, id, self.released.clone())?)
     }
 
@@ -343,20 +354,28 @@ impl Link {
     /// Hands the helper a request. A helper that stops reading them fills the socket between
     /// the two; after [`HELPER_PATIENCE`] the request fails rather than wait for it forever.
     async fn send(&self, request: &Request) -> Result<()> {
-        let sent = tokio::time::timeout(HELPER_PATIENCE, self.write(request)).await;
-        sent.unwrap_or_else(|_| {
-            tracing::warn!("the VM helper hasn't read a request in {HELPER_PATIENCE:?}");
-            Err(Error::Engine("The VM helper stopped answering.".to_owned()))
-        })
-    }
-
-    async fn write(&self, request: &Request) -> Result<()> {
         let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
-        let _writing = self.writing.lock().await;
+        let deadline = tokio::time::Instant::now() + HELPER_PATIENCE;
+        let stuck = || {
+            tracing::warn!("the VM helper hasn't read a request in {HELPER_PATIENCE:?}");
+            Error::Engine("The VM helper stopped answering.".to_owned())
+        };
+        let _writing =
+            tokio::time::timeout_at(deadline, self.writing.lock()).await.map_err(|_| stuck())?;
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(Error::Engine("The VM helper stopped answering.".to_owned()));
+        }
         let mut sent = 0;
         while sent < line.len() {
-            self.socket.writable().await.map_err(|_| Error::Stopped)?;
+            let Ok(writable) = tokio::time::timeout_at(deadline, self.socket.writable()).await
+            else {
+                if sent > 0 {
+                    self.broken.store(true, Ordering::Relaxed);
+                }
+                return Err(stuck());
+            };
+            writable.map_err(|_| Error::Stopped)?;
             match self.socket.try_write(&line[sent..]) {
                 Ok(count) => sent += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}

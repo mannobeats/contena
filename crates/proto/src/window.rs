@@ -132,8 +132,10 @@ async fn read_link<R: AsyncRead + Unpin>(
         let value = link.read_u32().await?;
         match kind {
             DATA => {
-                if value > CHUNK || unpassed.load(Ordering::Relaxed) + value > WINDOW {
-                    return Err(refused("the other end sent more than it may"));
+                // An empty frame is never sent, and taking them would queue without end.
+                if value == 0 || value > CHUNK || unpassed.load(Ordering::Relaxed) + value > WINDOW
+                {
+                    return Err(refused("the other end sent data it may not"));
                 }
                 let mut bytes = vec![0; value as usize];
                 link.read_exact(&mut bytes).await?;
@@ -283,6 +285,16 @@ mod tests {
         let in_flight = 64 * 1024 + WINDOW as usize + 64 * 1024;
         assert!(written <= in_flight + 1024, "{written} bytes crossed for a client reading none");
         assert!(produced.load(Ordering::Relaxed) < 1 << 20, "the server wasn't held back");
+    }
+
+    #[tokio::test]
+    async fn an_end_that_sends_empty_data_is_cut_off() {
+        let (link, mut other) = duplex(1024);
+        let (_client, plain) = duplex(1024);
+        let relaying = tokio::spawn(relay(link, plain));
+        other.write_all(&[DATA, 0, 0, 0, 0]).await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), relaying).await.unwrap();
+        assert_eq!(ended.unwrap().unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[tokio::test]

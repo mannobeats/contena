@@ -763,7 +763,9 @@ async fn a_client_that_stops_reading_holds_up_nobody_else() -> Outcome {
     let folder = tempfile::tempdir()?;
     let (engine, docker) = small_engine(folder.path(), 8).await?;
     engine.start().await?;
-    let outcome = stalled_streams(&engine, &docker).await;
+    let outcome = tokio::time::timeout(Duration::from_mins(3), stalled_streams(&engine, &docker))
+        .await
+        .unwrap_or_else(|_| Err("the streams never got going within 3 minutes".into()));
     engine.stop().await?;
     outcome
 }

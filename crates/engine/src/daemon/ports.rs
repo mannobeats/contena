@@ -374,8 +374,22 @@ mod tests {
         }
     }
 
+    /// Held by each test that publishes, so none is handed a port another just let go of.
+    static PUBLISHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// Publishes a port for `container` on a free port of the Mac, and returns the port. A port
+    /// found free can be taken before it is published; another is tried then.
+    fn publish_anywhere(ports: &Ports, vmm: &Arc<Vmm>, container: [u8; 4]) -> Port {
+        (0..10)
+            .find_map(|_| {
+                let port = docker_port(free_port(), container);
+                ports.publish(port, vmm).ok().map(|()| port)
+            })
+            .unwrap()
     }
 
     fn listened_for(port: u16) -> bool {
@@ -384,10 +398,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_port_docker_gives_the_next_container_before_the_last_one_ended_is_published() {
+        let _publishing = PUBLISHING.lock().await;
         let folder = tempfile::tempdir().unwrap();
-        let (ports, vmm, port) = (Ports::default(), no_vm(folder.path()), free_port());
-        let (old, new) = (docker_port(port, [172, 17, 0, 2]), docker_port(port, [172, 17, 0, 3]));
-        ports.publish(old, &vmm).unwrap();
+        let (ports, vmm) = (Ports::default(), no_vm(folder.path()));
+        let old = publish_anywhere(&ports, &vmm, [172, 17, 0, 2]);
+        let port = old.host_port;
+        let new = docker_port(port, [172, 17, 0, 3]);
         ports.publish(new, &vmm).unwrap();
         ports.unpublish(&old).await;
         assert!(listened_for(port), "the newer container lost its port");
@@ -397,23 +413,28 @@ mod tests {
 
     #[tokio::test]
     async fn a_port_published_again_right_after_it_ended_is_listened_for() {
+        let _publishing = PUBLISHING.lock().await;
         let folder = tempfile::tempdir().unwrap();
-        let (ports, vmm, port) = (Ports::default(), no_vm(folder.path()), free_port());
-        let first = docker_port(port, [172, 17, 0, 2]);
-        ports.publish(first, &vmm).unwrap();
+        let (ports, vmm) = (Ports::default(), no_vm(folder.path()));
+        let first = publish_anywhere(&ports, &vmm, [172, 17, 0, 2]);
         ports.unpublish(&first).await;
-        ports.publish(docker_port(port, [172, 17, 0, 3]), &vmm).unwrap();
-        assert!(listened_for(port));
+        ports.publish(docker_port(first.host_port, [172, 17, 0, 3]), &vmm).unwrap();
+        assert!(listened_for(first.host_port));
     }
 
     #[tokio::test]
     async fn the_engines_own_port_is_shared_with_nobody() {
+        let _publishing = PUBLISHING.lock().await;
         let folder = tempfile::tempdir().unwrap();
-        let (ports, vmm, port) = (Ports::default(), no_vm(folder.path()), free_port());
-        ports.publish(docker_port(port, [172, 17, 0, 2]), &vmm).unwrap();
-        assert!(ports.publish_own(docker_port(port, [127, 0, 0, 1]), &vmm).is_err());
-        let own = docker_port(free_port(), [127, 0, 0, 1]);
-        ports.publish_own(own, &vmm).unwrap();
+        let (ports, vmm) = (Ports::default(), no_vm(folder.path()));
+        let docker = publish_anywhere(&ports, &vmm, [172, 17, 0, 2]);
+        assert!(ports.publish_own(docker_port(docker.host_port, [127, 0, 0, 1]), &vmm).is_err());
+        let own = (0..10)
+            .find_map(|_| {
+                let own = docker_port(free_port(), [127, 0, 0, 1]);
+                ports.publish_own(own, &vmm).ok().map(|()| own)
+            })
+            .unwrap();
         assert!(ports.publish(docker_port(own.host_port, [172, 17, 0, 4]), &vmm).is_err());
     }
 

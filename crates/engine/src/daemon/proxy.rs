@@ -40,6 +40,8 @@ pub(crate) async fn serve(listener: UnixListener, engine: Arc<Engine>, used_for:
 }
 
 async fn work(mut client: UnixStream, engine: &Arc<Engine>) -> io::Result<()> {
+    // Held before the VM is woken: a VM going to sleep looks once more, and stays on.
+    let _connected = engine.hold();
     engine.activity.touch();
     let guest = match noting_a_wait("a Docker connection waiting for the VM", engine.wake()).await {
         Ok(guest) => guest,
@@ -93,8 +95,8 @@ async fn refuse(client: &mut UnixStream, reason: &str) -> io::Result<()> {
 }
 
 /// A client's connection that tells the engine when it is in use: while a request waits for its
-/// answer, and whenever bytes move. A stream of events that stays open but silent doesn't keep
-/// the VM awake; a pull or a build does.
+/// answer, and whenever bytes move. The connection being open keeps the VM awake by itself (see
+/// [`work`]); this is what the idle time is counted from once it closes.
 struct Watched<'a> {
     stream: UnixStream,
     activity: &'a Activity,

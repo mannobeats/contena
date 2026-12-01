@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Doing, Error, Result};
 use crate::log;
+use crate::serve::USUAL_OOM;
 
 const SETTINGS: &str = "/etc/docker/daemon.json";
 /// Docker stops its containers before it exits, each with ten seconds to finish by default.
@@ -54,8 +55,9 @@ impl Docker {
 fn spawn() -> Result<Child> {
     let group = format!("/sys/fs/cgroup/{GROUP}");
     fs::create_dir_all(&group).doing("create Docker's control group")?;
-    let become_docker =
-        format!("echo $$ > {group}/cgroup.procs && exec dockerd --config-file {SETTINGS}");
+    let become_docker = format!(
+        "{USUAL_OOM} && echo $$ > {group}/cgroup.procs && exec dockerd --config-file {SETTINGS}"
+    );
     Command::new("sh").args(["-c", &become_docker]).spawn().doing("start Docker")
 }
 

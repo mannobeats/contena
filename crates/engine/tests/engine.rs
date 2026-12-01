@@ -138,6 +138,7 @@ async fn scenario(engine: &Engine, docker: &Docker, folder: &Path) -> Outcome {
     runs_and_shares(engine, docker, folder).await?;
     publishes_ports(engine, docker).await?;
     knows_the_mac(docker).await?;
+    keeps_its_own_way_in(docker).await?;
     sees_changes_on_the_mac(docker, folder).await?;
     sleeps_and_keeps_data(engine, docker).await
 }
@@ -222,6 +223,34 @@ async fn publishes_ports(engine: &Engine, docker: &Docker) -> Outcome {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     docker.ok(&["rm", "-f", "unpublished"]).await?;
+    Ok(())
+}
+
+/// The guest keeps the way between it and the Mac clear of the rest of its work: the socket
+/// device's interrupts go to a CPU of its own, and the agent is never the one ended when memory
+/// runs out, while Docker is like any other program.
+async fn keeps_its_own_way_in(docker: &Docker) -> Outcome {
+    let look = r#"
+        for device in /sys/bus/virtio/devices/*; do
+            [ "$(cat "$device/device")" = 0x0013 ] && name=${device##*/}
+        done
+        irq=$(awk -v name="$name" '$NF == name { sub(":", "", $1); print $1 }' /proc/interrupts)
+        echo "$(cat /proc/irq/$irq/effective_affinity_list) $(nproc)"
+        cat /proc/$(pgrep -f '^/proc/self/exe serve$')/oom_score_adj
+        cat /proc/$(pgrep -x dockerd)/oom_score_adj
+    "#;
+    let said = docker
+        .ok(&["run", "--rm", "--privileged", "--pid=host", "alpine", "sh", "-c", look])
+        .await?;
+    let lines: Vec<&str> = said.lines().collect();
+    let [cpus_line, agent, dockerd] = lines.as_slice() else {
+        return Err(format!("the guest said {said:?}").into());
+    };
+    let (socket_cpu, cpus) = cpus_line.split_once(' ').ok_or("no CPUs said")?;
+    let last = cpus.parse::<usize>()?.saturating_sub(1);
+    ensure!(socket_cpu.parse::<usize>()? == last, "the socket device is on CPU {socket_cpu}");
+    ensure!(*agent == "-1000", "the agent's OOM score adjustment is {agent}");
+    ensure!(*dockerd == "0", "Docker's OOM score adjustment is {dockerd}");
     Ok(())
 }
 
@@ -433,6 +462,18 @@ async fn sleeps_and_keeps_data(engine: &Engine, docker: &Docker) -> Outcome {
     tokio::time::sleep(Duration::from_secs(8)).await;
     ensure!(engine.status().await.phase == Phase::Running, "the VM slept while held");
     drop(hold);
+    phase_becomes(engine, Phase::Asleep, Duration::from_secs(30)).await?;
+
+    // A client connected to Docker keeps the VM awake between its requests, however long it
+    // says nothing, as a test suite's client does.
+    let mut client = tokio::net::UnixStream::connect(engine.home().docker_socket()).await?;
+    client.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n").await?;
+    let mut answer = [0; 12];
+    client.read_exact(&mut answer).await?;
+    ensure!(answer.starts_with(b"HTTP/1.1 200"), "Docker answered {answer:?}");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    ensure!(engine.status().await.phase == Phase::Running, "the VM slept with a client connected");
+    drop(client);
     phase_becomes(engine, Phase::Asleep, Duration::from_secs(30)).await
 }
 
@@ -605,4 +646,422 @@ async fn stopping_an_engine_that_answers_nobody_ends_it() -> Outcome {
     both_end(pid, helper, Duration::from_secs(15)).await?;
     stopped?;
     Ok(())
+}
+
+/// A container that publishes a port without naming one gets a port the Mac can listen for, also
+/// when the one Docker would choose is taken there, and `docker port` says which it got.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
+async fn a_port_docker_chooses_is_free_on_the_mac() -> Outcome {
+    // Docker's first choice, taken before the engine starts. Whoever holds it, it stays taken.
+    let _first = std::net::TcpListener::bind(("127.0.0.1", 32768));
+    let folder = tempfile::tempdir()?;
+    let (engine, docker) = small_engine(folder.path(), 8).await?;
+    engine.start().await?;
+    let outcome = chooses_free_ports(&docker).await;
+    engine.stop().await?;
+    outcome
+}
+
+async fn chooses_free_ports(docker: &Docker) -> Outcome {
+    let first = published(docker, "first").await?;
+    ensure!(first != 32768, "Docker chose 32768, which the Mac has taken");
+    // The port Docker would choose next, taken while the engine runs.
+    let next = first + 1;
+    let _taken = std::net::TcpListener::bind(("127.0.0.1", next));
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let second = published(docker, "second").await?;
+    ensure!(second != next, "Docker chose {next}, which the Mac has taken");
+    docker.ok(&["rm", "-f", "first", "second"]).await?;
+    Ok(())
+}
+
+/// Starts nginx with its port published on a port Docker chooses, and returns that port once
+/// nginx answers on it on the Mac.
+async fn published(docker: &Docker, name: &str) -> Outcome<u16> {
+    docker.ok(&["run", "-d", "--name", name, "-p", "127.0.0.1::80", "nginx:alpine"]).await?;
+    let said = docker.ok(&["port", name, "80/tcp"]).await?;
+    let port: u16 = said.rsplit(':').next().ok_or("docker port said nothing")?.parse()?;
+    let asked = Instant::now();
+    while http_status(port).await.ok().as_deref() != Some("HTTP/1.1 200 OK") {
+        ensure!(asked.elapsed() < Duration::from_secs(10), "nginx never answered on {port}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Ok(port)
+}
+
+/// A guest that stops answering for longer than a connection is waited for, as one did under
+/// load, keeps the clients that connect meanwhile waiting until it answers again, instead of
+/// turning them away. The stall is made by stopping the VM's own process for 15 seconds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
+async fn clients_wait_through_a_guest_that_stalls() -> Outcome {
+    let others = vm_processes()?;
+    let folder = tempfile::tempdir()?;
+    let (engine, docker) = small_engine(folder.path(), 8).await?;
+    engine.start().await?;
+    docker.ok(&["version"]).await?;
+    let ours: Vec<i32> = vm_processes()?.into_iter().filter(|pid| !others.contains(pid)).collect();
+    let outcome = match ours.as_slice() {
+        [vm] => waits_through_a_stall(engine.home().docker_socket(), *vm).await,
+        _ => Err(format!("this engine's VM process isn't known among {ours:?}").into()),
+    };
+    engine.stop().await?;
+    outcome
+}
+
+/// The process of each VM Apple's framework runs on this Mac.
+fn vm_processes() -> Outcome<Vec<i32>> {
+    let found = std::process::Command::new("pgrep")
+        .args(["-f", "com.apple.Virtualization.VirtualMachine"])
+        .output()?;
+    Ok(String::from_utf8_lossy(&found.stdout).lines().filter_map(|pid| pid.parse().ok()).collect())
+}
+
+async fn waits_through_a_stall(socket: PathBuf, vm: i32) -> Outcome {
+    let target = std::sync::Arc::new(Target { socket, port: 0 });
+    signal(vm, "STOP")?;
+    let mut clients = Vec::new();
+    for second in 0..12 {
+        let target = std::sync::Arc::clone(&target);
+        clients.push(tokio::spawn(async move {
+            let asked = Instant::now();
+            let answer = tokio::time::timeout(Duration::from_mins(1), target.ask(Probe::Ping));
+            (second, matches!(answer.await, Ok(Ok(true))), asked.elapsed())
+        }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Whatever happened, the VM runs again before anything is said about it.
+    signal(vm, "CONT")?;
+    let mut turned_away = Vec::new();
+    for client in clients {
+        let (second, answered, took) = client.await?;
+        if !answered {
+            turned_away.push(format!("the client of second {second} after {took:?}"));
+        }
+    }
+    ensure!(turned_away.is_empty(), "turned away: {}", turned_away.join(", "));
+    Ok(())
+}
+
+/// How long [`connections_stay_quick_under_load`] keeps the guest busy. `CONTENA_LOAD_SECONDS`
+/// changes it.
+const LOAD: Duration = Duration::from_secs(150);
+/// The slowest a connection may be opened while the guest works hard. One that waits behind the
+/// load at all takes seconds; a quick one takes milliseconds.
+const QUICK_UNDER_LOAD: Duration = Duration::from_secs(2);
+
+/// A way in that the probes open over and over, as Testcontainers does: a new connection each
+/// time, one short question, and the time until the first byte of the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// `GET /_ping` on Docker's socket.
+    Ping,
+    /// `GET /containers/json` on Docker's socket: Docker itself has to work for the answer.
+    List,
+    /// PostgreSQL's TLS question on a port a database container publishes.
+    Published,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    probe: Probe,
+    at: Duration,
+    took: Duration,
+    answered: bool,
+}
+
+/// Connections to Docker and to published ports open quickly while the guest works as hard as a
+/// test suite makes it: two Kubernetes clusters, databases under load, x86-64 programs under
+/// Rosetta and memory that grows fast, right after the VM starts. What it measured is in
+/// `target/load-report.txt`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI, 20 GiB and about five minutes"]
+async fn connections_stay_quick_under_load() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let home = Home::at(folder.path().join("home"));
+    let config = EngineConfig { memory_gib: 20, ..EngineConfig::default() };
+    config.save(&home.config_file())?;
+    let engine = Engine::locate(home.clone(), Some(&engine_program()?));
+    ensure!(engine.status().await.phase == Phase::Stopped, "an engine already runs here");
+    let docker = Docker::new(&home);
+    let outcome = under_load(&engine, &docker).await;
+    engine.stop().await?;
+    let samples = outcome?;
+    // Listing containers is Docker's own work, which load slows; it only has to be answered.
+    let slow: Vec<String> = [Probe::Ping, Probe::List, Probe::Published]
+        .into_iter()
+        .filter_map(|probe| {
+            let mut loaded: Vec<&Sample> =
+                samples.iter().filter(|sample| sample.probe == probe).collect();
+            loaded.sort_by_key(|sample| sample.took);
+            let failed = loaded.iter().filter(|sample| !sample.answered).count();
+            let slowest = loaded.last()?.took;
+            let too_slow = probe != Probe::List && slowest > QUICK_UNDER_LOAD;
+            (failed > 0 || too_slow)
+                .then(|| format!("{probe:?}: {failed} failed, the slowest took {slowest:?}"))
+        })
+        .collect();
+    ensure!(slow.is_empty(), "connections were slow under load: {}", slow.join("; "));
+    Ok(())
+}
+
+async fn under_load(engine: &Engine, docker: &Docker) -> Outcome<Vec<Sample>> {
+    engine.start().await?;
+    for image in ["rancher/k3s:v1.37.2-k3s1", "postgres:18.7-alpine", "alpine"] {
+        docker.ok(&["pull", "-q", image]).await?;
+    }
+    docker.ok(&["pull", "-q", "--platform", "linux/amd64", "busybox"]).await?;
+    // The load starts as the VM does, when the guest has been sized to the little it holds.
+    engine.stop().await?;
+    engine.start().await?;
+    let databases = start_databases(docker).await?;
+    let started = Instant::now();
+    let memory = std::sync::Mutex::new(String::new());
+    let samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut probes = Vec::new();
+    for worker in 0..16 {
+        let probe = match worker % 4 {
+            0 | 1 => Probe::Ping,
+            2 => Probe::List,
+            _ => Probe::Published,
+        };
+        let target = Target {
+            socket: engine.home().docker_socket(),
+            port: databases[worker % databases.len()],
+        };
+        let (samples, stop) = (std::sync::Arc::clone(&samples), std::sync::Arc::clone(&stop));
+        probes.push(tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let asked = Instant::now();
+                let answered =
+                    tokio::time::timeout(Duration::from_secs(30), target.ask(probe)).await;
+                let sample = Sample {
+                    probe,
+                    at: asked - started,
+                    took: asked.elapsed(),
+                    answered: matches!(answered, Ok(Ok(true))),
+                };
+                samples.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(sample);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }));
+    }
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let loaded = started.elapsed();
+    let load = std::env::var("CONTENA_LOAD_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .map_or(LOAD, Duration::from_secs);
+    // The load goes on until its time is up; it ends early only when a step of it fails.
+    let outcome = tokio::select! {
+        outcome = load_the_guest(docker, &databases) => outcome,
+        () = note_memory(engine, started, &memory) => Ok(()),
+        () = tokio::time::sleep(load) => Ok(()),
+    };
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    for probe in probes {
+        probe.await?;
+    }
+    let samples =
+        std::mem::take(&mut *samples.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+    let memory = memory.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let report = format!("{}{memory}", report(&samples, loaded));
+    std::fs::write(repository().join("target/load-report.txt"), report)?;
+    outcome?;
+    Ok(samples.into_iter().filter(|sample| sample.at >= loaded).collect())
+}
+
+/// Four PostgreSQL servers on ports of the Mac, as a test suite starts them, ready to answer.
+async fn start_databases(docker: &Docker) -> Outcome<Vec<u16>> {
+    let mut ports = Vec::new();
+    for number in 0..4 {
+        let name = format!("db{number}");
+        docker
+            .ok(&[
+                "run",
+                "-d",
+                "--name",
+                &name,
+                "-e",
+                "POSTGRES_PASSWORD=load",
+                "-p",
+                "127.0.0.1::5432",
+                "postgres:18.7-alpine",
+            ])
+            .await?;
+        let published = docker.ok(&["port", &name, "5432/tcp"]).await?;
+        let port = published.rsplit(':').next().ok_or("no port")?.parse()?;
+        ports.push(port);
+    }
+    for number in 0..4 {
+        // Over TCP: while the image sets the database up, its server answers on a socket only.
+        let ready = ["exec", &format!("db{number}"), "pg_isready", "-h", "127.0.0.1"];
+        let waited = Instant::now();
+        while docker.run(&ready, "").await?.status.code() != Some(0) {
+            ensure!(waited.elapsed() < Duration::from_mins(1), "db{number} never got ready");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    Ok(ports)
+}
+
+/// Everything a busy test suite does at once.
+async fn load_the_guest(docker: &Docker, databases: &[u16]) -> Outcome {
+    for number in 0..2 {
+        docker
+            .ok(&[
+                "run",
+                "-d",
+                "--privileged",
+                "--name",
+                &format!("k3s{number}"),
+                "--tmpfs",
+                "/run",
+                "--tmpfs",
+                "/var/run",
+                "-p",
+                "127.0.0.1::6443",
+                "rancher/k3s:v1.37.2-k3s1",
+                "server",
+                "--disable=traefik",
+            ])
+            .await?;
+    }
+    // x86-64 programs under Rosetta on every core, as a browser in a test does.
+    let spin = "for i in $(seq $(nproc)); do (while :; do :; done) & done; wait";
+    docker
+        .ok(&[
+            "run",
+            "-d",
+            "--name",
+            "rosetta",
+            "--platform",
+            "linux/amd64",
+            "--cpus",
+            "6",
+            "busybox",
+            "sh",
+            "-c",
+            spin,
+        ])
+        .await?;
+    // Memory that grows by half a GiB a second up to 10 GiB.
+    let grow = "for i in $(seq 20); do dd if=/dev/zero of=/fill/$i bs=1M count=512; \
+                sleep 1; done 2>/dev/null; sleep 3600";
+    docker
+        .ok(&[
+            "run",
+            "-d",
+            "--name",
+            "grower",
+            "--tmpfs",
+            "/fill:size=11g",
+            "alpine",
+            "sh",
+            "-c",
+            grow,
+        ])
+        .await?;
+    for number in 0..databases.len() {
+        let name = format!("db{number}");
+        docker
+            .ok(&["exec", &name, "pgbench", "-U", "postgres", "-i", "-s", "20", "postgres"])
+            .await?;
+        let bench =
+            ["exec", "-d", &name, "pgbench", "-U", "postgres", "-c", "8", "-T", "900", "postgres"];
+        docker.ok(&bench).await?;
+    }
+    // And containers started and removed again and again.
+    loop {
+        docker.ok(&["run", "--rm", "alpine", "true"]).await?;
+    }
+}
+
+/// Notes the guest's memory every five seconds in `log`, for the report.
+async fn note_memory(engine: &Engine, started: Instant, log: &std::sync::Mutex<String>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        if let Some(vm) = engine.status().await.vm {
+            let line = format!(
+                "{:>5}s  memory used {} MiB, allowed {} MiB\n",
+                started.elapsed().as_secs(),
+                vm.memory.used_bytes >> 20,
+                vm.memory.allowed_bytes >> 20
+            );
+            log.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_str(&line);
+        }
+    }
+}
+
+struct Target {
+    socket: PathBuf,
+    port: u16,
+}
+
+impl Target {
+    /// Opens a new connection, asks one thing and waits for the answer to start.
+    async fn ask(&self, probe: Probe) -> std::io::Result<bool> {
+        let mut answer = [0; 12];
+        match probe {
+            Probe::Ping | Probe::List => {
+                let path = if probe == Probe::Ping { "/_ping" } else { "/containers/json" };
+                let mut docker = tokio::net::UnixStream::connect(&self.socket).await?;
+                let request = format!("GET {path} HTTP/1.1\r\nHost: docker\r\n\r\n");
+                docker.write_all(request.as_bytes()).await?;
+                docker.read_exact(&mut answer).await?;
+                Ok(answer.starts_with(b"HTTP/1.1 200"))
+            }
+            Probe::Published => {
+                let mut database = TcpStream::connect(("127.0.0.1", self.port)).await?;
+                database.write_all(&[0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]).await?;
+                database.read_exact(&mut answer[..1]).await?;
+                Ok(answer[0] == b'N' || answer[0] == b'S')
+            }
+        }
+    }
+}
+
+/// Each probe's times before and under load, and every probe's for each ten seconds.
+fn report(samples: &[Sample], loaded: Duration) -> String {
+    let summary = |label: &str, chosen: Vec<&Sample>| {
+        let mut times: Vec<Duration> = chosen.iter().map(|sample| sample.took).collect();
+        times.sort();
+        let failed = chosen.iter().filter(|sample| !sample.answered).count();
+        let at = |per_mille: usize| {
+            let index = times.len().saturating_sub(1) * per_mille / 1000;
+            times.get(index).map_or(0, Duration::as_millis)
+        };
+        format!(
+            "{label:<28} n={:<6} failed={failed:<4} p50={:>6}ms p95={:>6}ms p99={:>6}ms max={:>6}ms\n",
+            times.len(),
+            at(500),
+            at(950),
+            at(990),
+            at(1000)
+        )
+    };
+    let mut report = String::new();
+    for probe in [Probe::Ping, Probe::List, Probe::Published] {
+        let of = |under: bool| {
+            samples
+                .iter()
+                .filter(|sample| sample.probe == probe && (sample.at >= loaded) == under)
+                .collect::<Vec<_>>()
+        };
+        report += &summary(&format!("{probe:?} before load"), of(false));
+        report += &summary(&format!("{probe:?} under load"), of(true));
+    }
+    let end = samples.iter().map(|sample| sample.at).max().unwrap_or_default();
+    let mut from = Duration::ZERO;
+    while from <= end {
+        let window =
+            |sample: &&Sample| sample.at >= from && sample.at < from + Duration::from_secs(10);
+        let chosen = samples.iter().filter(window).collect();
+        report += &summary(&format!("all, {:>3}s..", from.as_secs()), chosen);
+        from += Duration::from_secs(10);
+    }
+    report
 }

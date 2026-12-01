@@ -7,6 +7,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Command;
 
 use contena_agent::disk::{self, HEADER_LEN, Superblock};
+use contena_agent::interrupts;
 use rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, unmount,
 };
@@ -31,11 +32,16 @@ pub(crate) fn run() -> ! {
 fn start() -> Result<()> {
     writable_root()?;
     system_mounts()?;
+    spread_interrupts();
     let disk_problem = data_disk()?;
     // Linux keeps written data in memory for up to thirty seconds before it goes to disk. If the
     // VM loses power in that time, files written just before come back empty. Five seconds keeps
     // that window small; the Mac's own cache makes the extra writes cheap.
     fs::write("/proc/sys/vm/dirty_expire_centisecs", "500").doing("set how long data may wait")?;
+    // Docker chooses ports from this range; the engine looks ahead in the same one.
+    let docker_ports = contena_proto::DOCKER_PORTS;
+    let range = format!("{} {}", docker_ports.start(), docker_ports.end());
+    fs::write("/proc/sys/net/ipv4/ip_local_port_range", range).doing("set Docker's port range")?;
     let mut agent = Command::new("/proc/self/exe");
     agent.arg("serve").env("PATH", crate::PATH);
     if let Some(problem) = disk_problem {
@@ -115,6 +121,26 @@ fn limits_for_containers() -> Result<()> {
     let all: Vec<String> = controllers.split_whitespace().map(|name| format!("+{name}")).collect();
     fs::write("/sys/fs/cgroup/cgroup.subtree_control", all.join(" "))
         .doing("enable the controllers")
+}
+
+/// Spreads the devices' interrupts over the CPUs (see [`interrupts`]). A guest whose interrupts
+/// stay where the kernel put them still runs, only slower under load, so a failure is only said.
+fn spread_interrupts() {
+    let Ok(listed) = fs::read_to_string("/proc/interrupts") else { return };
+    let devices: Vec<(u32, u32)> = interrupts::virtio(&listed)
+        .into_iter()
+        .filter_map(|(interrupt, name)| {
+            let id = fs::read_to_string(format!("/sys/bus/virtio/devices/{name}/device")).ok()?;
+            Some((interrupt, u32::from_str_radix(id.trim().trim_start_matches("0x"), 16).ok()?))
+        })
+        .collect();
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    for (interrupt, cpu) in interrupts::spread(&devices, cpus) {
+        let affinity = format!("/proc/irq/{interrupt}/smp_affinity_list");
+        if let Err(error) = fs::write(affinity, cpu.to_string()) {
+            log(format_args!("interrupt {interrupt} stays on the CPU it was on: {error}"));
+        }
+    }
 }
 
 fn tmpfs(at: &str, options: &CStr) -> Result<()> {

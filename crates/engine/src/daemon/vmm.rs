@@ -11,7 +11,9 @@
 //!
 //! The helper holds Apple's object for every connection until the engine releases it, which a
 //! [`Connection`] does when it is dropped. Letting that object go while the descriptor is still
-//! in use cuts about one new connection in a hundred off before its first answer.
+//! in use cuts about one new connection in a hundred off before its first answer. A connection
+//! that arrives after whoever asked for it stopped waiting is released at once, or the helper and
+//! the guest would each hold their end of it for as long as the VM runs.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, IoSliceMut};
@@ -21,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 use serde::{Deserialize, Serialize};
@@ -37,7 +40,12 @@ use crate::error::{Error, Result};
 
 /// How long the helper gets to take a request, and to hand over a connection. It answers in
 /// milliseconds; one that takes this long is stuck, and waiting on would stall whoever asked.
-const HELPER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+const HELPER_PATIENCE: Duration = Duration::from_secs(10);
+/// How long [`Vmm::connect`] keeps asking for a connection before it gives up. A guest that works
+/// hard can take seconds to take one; whoever wants it is better served slowly than turned away.
+const CONNECT_PATIENCE: Duration = Duration::from_mins(2);
+/// The longest pause between two attempts at a connection.
+const LONGEST_PAUSE: Duration = Duration::from_secs(1);
 
 /// The helpers this engine started that still run, by process ID, so an engine that must end
 /// at once can take their VMs down with it.
@@ -309,8 +317,16 @@ impl Vmm {
         }
     }
 
-    /// Opens a connection to a port the guest listens on.
+    /// Opens a connection to a port the guest listens on. An attempt that isn't answered in time,
+    /// or that the guest turns away, is made again until [`CONNECT_PATIENCE`] is up: nothing has
+    /// been sent on the connection yet, so asking again is always safe. Fails at once when the VM
+    /// is gone.
     pub(crate) async fn connect(&self, port: u32) -> Result<Connection> {
+        patiently(CONNECT_PATIENCE, || self.connect_once(port)).await
+    }
+
+    /// Opens a connection to a port the guest listens on, in one attempt.
+    pub(crate) async fn connect_once(&self, port: u32) -> Result<Connection> {
         let id = self.link.next.fetch_add(1, Ordering::Relaxed);
         let (answer, answered) = oneshot::channel();
         match self.link.waiting.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
@@ -332,7 +348,7 @@ impl Vmm {
             )))
         });
         if descriptor.is_err() {
-            // An answer that comes after all is dropped, and its descriptor closed with it.
+            // An answer that comes after all finds nobody waiting, and is released.
             let mut waiting = self.link.waiting.lock().unwrap_or_else(PoisonError::into_inner);
             waiting.as_mut().map(|waiting| waiting.remove(&id));
         }
@@ -383,6 +399,35 @@ impl Link {
             }
         }
         Ok(())
+    }
+}
+
+/// Makes `attempt` until it succeeds, the VM is gone or `patience` is up, pausing a little
+/// longer after each failure. The last failure is the error.
+async fn patiently<T, F: Future<Output = Result<T>>>(
+    patience: Duration,
+    mut attempt: impl FnMut() -> F,
+) -> Result<T> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(50);
+    let mut attempts = 1;
+    loop {
+        let error = match attempt().await {
+            Ok(done) => {
+                if attempts > 1 {
+                    tracing::info!("a connection to the guest opened after {attempts} attempts");
+                }
+                return Ok(done);
+            }
+            Err(Error::Stopped) => return Err(Error::Stopped),
+            Err(error) => error,
+        };
+        if started.elapsed() + pause >= patience {
+            return Err(error);
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(LONGEST_PAUSE);
+        attempts += 1;
     }
 }
 
@@ -452,8 +497,11 @@ fn handle(link: &Link, events: &Events, message: Message, descriptors: &mut VecD
             .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
             .and_then(|waiting| waiting.remove(&id));
-        if let Some(waiting) = waiting {
-            let _ = waiting.send(answer);
+        let taken = waiting.is_some_and(|waiting| waiting.send(answer).is_ok());
+        if !taken {
+            // Whoever asked gave up. The helper still holds the connection, and the guest its
+            // end; releasing it lets both go. Fails only once the helper is gone.
+            let _ = events.released.send(id);
         }
         return;
     }
@@ -469,5 +517,106 @@ fn handle(link: &Link, events: &Events, message: Message, descriptors: &mut VecD
             let _ = events.changed.send(message.changes.unwrap_or_default());
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU32;
+
+    use super::*;
+
+    fn link() -> Link {
+        let (ours, _) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        Link {
+            socket: UnixStream::from_std(ours).unwrap(),
+            writing: tokio::sync::Mutex::new(()),
+            broken: std::sync::atomic::AtomicBool::new(false),
+            waiting: Mutex::new(Some(Waiting::new())),
+            next: AtomicU64::new(1),
+        }
+    }
+
+    fn events() -> (Events, mpsc::UnboundedReceiver<u64>) {
+        let (release, releases) = mpsc::unbounded_channel();
+        let events = Events {
+            power: watch::channel(Power::On).0,
+            accept: mpsc::unbounded_channel().0,
+            released: release,
+            changed: mpsc::unbounded_channel().0,
+        };
+        (events, releases)
+    }
+
+    fn descriptor() -> OwnedFd {
+        OwnedFd::from(std::os::unix::net::UnixStream::pair().unwrap().0)
+    }
+
+    fn answer(id: u64) -> Message {
+        serde_json::from_str(&format!(r#"{{"id":{id}}}"#)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_connection_nobody_waits_for_any_more_is_released() {
+        let (link, (events, mut releases)) = (link(), events());
+        let mut descriptors = VecDeque::from([descriptor()]);
+        handle(&link, &events, answer(7), &mut descriptors);
+        assert!(descriptors.is_empty(), "the descriptor went with its answer");
+        assert_eq!(releases.try_recv().ok(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_connection_whose_asker_left_is_released() {
+        let (link, (events, mut releases)) = (link(), events());
+        let (answer_to, answered) = oneshot::channel();
+        link.waiting.lock().unwrap().as_mut().unwrap().insert(7, answer_to);
+        drop(answered);
+        handle(&link, &events, answer(7), &mut VecDeque::from([descriptor()]));
+        assert_eq!(releases.try_recv().ok(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_connection_someone_waits_for_is_theirs() {
+        let (link, (events, mut releases)) = (link(), events());
+        let (answer_to, answered) = oneshot::channel();
+        link.waiting.lock().unwrap().as_mut().unwrap().insert(7, answer_to);
+        handle(&link, &events, answer(7), &mut VecDeque::from([descriptor()]));
+        assert!(answered.await.unwrap().is_ok());
+        assert!(releases.try_recv().is_err(), "nothing was released");
+    }
+
+    #[tokio::test]
+    async fn an_attempt_that_fails_is_made_again() {
+        let attempts = AtomicU32::new(0);
+        let opened = patiently(Duration::from_secs(5), || async {
+            let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+            if attempt < 3 { Err(Error::Engine("not yet".to_owned())) } else { Ok(attempt) }
+        })
+        .await;
+        assert_eq!(opened.ok(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn attempts_end_when_patience_is_up_with_the_last_reason() {
+        let started = Instant::now();
+        let opened: Result<()> = patiently(Duration::from_millis(300), || async {
+            Err(Error::Engine("the guest is busy".to_owned()))
+        })
+        .await;
+        assert!(matches!(opened, Err(Error::Engine(reason)) if reason == "the guest is busy"));
+        assert!(started.elapsed() < Duration::from_millis(400), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_vm_that_is_gone_is_not_asked_again() {
+        let attempts = AtomicU32::new(0);
+        let opened: Result<()> = patiently(Duration::from_secs(5), || async {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            Err(Error::Stopped)
+        })
+        .await;
+        assert!(matches!(opened, Err(Error::Stopped)));
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
     }
 }

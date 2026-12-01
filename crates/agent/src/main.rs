@@ -28,6 +28,8 @@ mod serve;
 #[cfg(target_os = "linux")]
 mod system;
 #[cfg(target_os = "linux")]
+mod taken;
+#[cfg(target_os = "linux")]
 mod watching;
 
 use std::io::Write;

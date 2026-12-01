@@ -258,18 +258,35 @@ impl Engine {
                 used_bytes: stats.memory_used(),
             };
             *self.memory.lock().unwrap_or_else(PoisonError::into_inner) = Some(used);
-            // A cluster that is on is in use, also while it starts and has no pods yet.
-            let cluster_off = *self.kubernetes.lock().unwrap_or_else(PoisonError::into_inner)
-                == ClusterState::Off;
-            let unused = !stats.busy
-                && cluster_off
-                && self.holds.load(Ordering::Relaxed) == 0
-                && self.activity.quiet_for(idle);
-            if config.sleep_when_idle && unused {
-                tracing::info!("nothing runs and nobody asks: turning the VM off");
-                return self.power_down(Phase::Asleep).await;
+            if config.sleep_when_idle && !stats.busy && self.unused(idle) && self.sleep(idle).await
+            {
+                return;
             }
         }
+    }
+
+    /// Nobody uses the VM: no cluster is on, nothing holds it, no client is connected to Docker
+    /// or waits for an answer, and nothing was said for `idle`.
+    fn unused(&self, idle: Duration) -> bool {
+        // A cluster that is on is in use, also while it starts and has no pods yet.
+        let cluster_off =
+            *self.kubernetes.lock().unwrap_or_else(PoisonError::into_inner) == ClusterState::Off;
+        cluster_off && self.holds.load(Ordering::Relaxed) == 0 && self.activity.quiet_for(idle)
+    }
+
+    /// Turns the VM off if it is still unused once no client can reach it: one that connected in
+    /// the meantime holds it and keeps it on, and one that connects from now on waits for the
+    /// VM to start again. Says whether it turned the VM off.
+    async fn sleep(&self, idle: Duration) -> bool {
+        let guest =
+            noting_a_wait("turning the VM off, waiting for a start in progress", self.guest.lock())
+                .await;
+        if !self.unused(idle) {
+            return false;
+        }
+        tracing::info!("nothing runs and nobody asks: turning the VM off");
+        self.shut_down(guest, Phase::Asleep).await;
+        true
     }
 
     /// Starts the cluster with the saved settings and makes it `kubectl`'s current one.
@@ -320,7 +337,7 @@ impl Engine {
         if cluster == ClusterState::Off {
             let port = self.kubernetes_port.lock().unwrap_or_else(PoisonError::into_inner).take();
             if let Some(port) = port {
-                self.ports.unpublish(&port);
+                self.ports.unpublish_own(&port);
             }
         }
         *self.kubernetes.lock().unwrap_or_else(PoisonError::into_inner) = cluster;
@@ -345,9 +362,18 @@ impl Engine {
     /// Stops Docker and its containers, turns the VM off and ends in `phase`.
     async fn power_down(&self, phase: Phase) {
         // A boot in progress holds the guest until it ends.
-        let mut guest =
+        let guest =
             noting_a_wait("turning the VM off, waiting for a start in progress", self.guest.lock())
                 .await;
+        self.shut_down(guest, phase).await;
+    }
+
+    /// As [`Self::power_down`], with the guest already in hand.
+    async fn shut_down(
+        &self,
+        mut guest: tokio::sync::MutexGuard<'_, Option<Arc<Guest>>>,
+        phase: Phase,
+    ) {
         if let Some(guest) = guest.take() {
             self.ports.clear();
             self.set_kubernetes(ClusterState::Off);

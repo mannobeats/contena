@@ -78,9 +78,25 @@ pub(crate) fn stop_with_app(app: &AppHandle) {
     for window in app.webview_windows().values() {
         let _ = window.hide();
     }
-    if let Err(error) = tauri::async_runtime::block_on(state.engine.own.stop()) {
-        tracing::warn!("the engine didn't stop with the app: {error}");
+    let own = state.engine.own.clone();
+    match apart(async move { own.stop().await }) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::warn!("the engine didn't stop with the app: {error}"),
+        Err(error) => tracing::warn!("the engine couldn't be asked to stop: {error}"),
     }
+}
+
+/// Runs `work` to its end on a thread and runtime of its own, and waits for it. This is how the
+/// main thread waits as the app quits: Tauri's runtime can't be waited on there, since its tasks
+/// ask the main thread things (whether a window shows) and wait for the answer, which would
+/// never come. Quitting hung that way, after the engine had stopped, and opening the app again
+/// only brought back the hung one.
+fn apart<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> std::io::Result<T> {
+    let ran = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        Ok(runtime.block_on(work))
+    });
+    ran.join().unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
 }
 
 fn starts_with_app(choice: StartEngine, phase: EnginePhase) -> bool {
@@ -398,6 +414,27 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_thread_waits_for_the_engine_without_the_apps_runtime() {
+        // The app's runtime, its one worker waiting for the main thread to answer, as a task
+        // that asks whether a window shows does.
+        let app = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (answer, waiting) = std::sync::mpsc::channel::<()>();
+        app.spawn(async move { waiting.recv() });
+        std::thread::sleep(Duration::from_millis(50));
+        let stopped = apart(async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            "stopped"
+        });
+        assert_eq!(stopped.unwrap(), "stopped");
+        answer.send(()).unwrap();
+        app.shutdown_timeout(Duration::from_secs(1));
+    }
 
     fn engine(phase: Phase) -> Status {
         Status { phase, ..Status::stopped() }

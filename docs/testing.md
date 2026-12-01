@@ -10,7 +10,12 @@
   the `docker` command: containers, the Mac's folders, published ports, reaching the Mac by
   name, the SSH agent, changes to the Mac's files as containers see and hear of them, sleeping
   and waking, that nothing written is lost over a stop, a data disk that grows with what is on
-  it, and a stop that ends however stuck the engine or its helper is. `crates/machines/tests/machines.rs` makes real
+  it, a stop that ends however stuck the engine or its helper is, a client connected to Docker
+  keeping the VM awake, clients waiting through a guest that stalls (its VM process stopped for 15 s) instead of being turned away, a port Docker chooses being free on the Mac, and connections opening
+  quickly while two Kubernetes clusters, databases and Rosetta programs keep the guest busy
+  (`connections_stay_quick_under_load`, about five minutes and 20 GiB; it writes what it
+  measured to `target/load-report.txt`, and `CONTENA_ENGINE`, `CONTENA_VMM` and
+  `CONTENA_GUEST` measure an installed engine instead). `crates/machines/tests/machines.rs` makes real
   machines of every distribution. Both are ignored by default and need what
   `scripts/build-engine.sh`, `scripts/build-guest.sh` and `scripts/fetch-tools.sh` build; run
   them before changing the engine, the agent, the guest or the VM helper. A bug in any of those

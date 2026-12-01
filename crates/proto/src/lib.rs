@@ -42,6 +42,21 @@ pub enum EngineCall {
     /// Stops Docker and its containers, then powers the guest off. Answer: `()`, before the power
     /// goes.
     Shutdown,
+    /// The ports of [`DOCKER_PORTS`] that are taken on the Mac, all of them each time: the guest
+    /// holds them, so Docker doesn't choose one for a container and fail to publish it. Answer:
+    /// `()`.
+    Taken(Taken),
+}
+
+/// The ports Docker chooses from for a container that publishes a port without naming one: the
+/// guest's `ip_local_port_range`, which the agent sets to this as it starts.
+pub const DOCKER_PORTS: std::ops::RangeInclusive<u16> = 32768..=60999;
+
+/// Ports taken on the Mac, by transport.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Taken {
+    pub tcp: Vec<u16>,
+    pub udp: Vec<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

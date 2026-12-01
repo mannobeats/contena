@@ -5,6 +5,7 @@ pub mod changes;
 pub mod daemon;
 pub mod disk;
 pub mod dns;
+pub mod interrupts;
 pub mod kube;
 pub mod memory;
 pub mod network;

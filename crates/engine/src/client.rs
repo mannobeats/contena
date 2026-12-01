@@ -33,14 +33,14 @@ pub struct Engine {
 /// An open conversation with the engine. Its calls end when it is dropped.
 struct Connection {
     caller: Caller,
-    notes: mpsc::Receiver<Incoming<EngineNote>>,
+    notes: mpsc::UnboundedReceiver<Incoming<EngineNote>>,
 }
 
 /// Keeps the engine's VM awake until dropped.
 #[derive(Debug)]
 pub struct Hold {
     _connection: Caller,
-    notes: mpsc::Receiver<Incoming<EngineNote>>,
+    notes: mpsc::UnboundedReceiver<Incoming<EngineNote>>,
 }
 
 impl Hold {
@@ -55,7 +55,7 @@ impl Hold {
 #[derive(Debug)]
 pub struct Changes {
     _connection: Caller,
-    notes: mpsc::Receiver<Incoming<EngineNote>>,
+    notes: mpsc::UnboundedReceiver<Incoming<EngineNote>>,
 }
 
 impl Changes {

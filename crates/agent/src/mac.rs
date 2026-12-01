@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use contena_agent::dns;
-use contena_proto::{HOST_PORT, MAC, REACHED, Reach, SSH_AGENT};
+use contena_proto::{HOST_PORT, MAC, REACHED, Reach, SSH_AGENT, window};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UdpSocket, UnixListener};
 use tokio_vsock::{VMADDR_CID_HOST, VsockAddr, VsockStream};
@@ -89,7 +89,14 @@ pub(crate) async fn reach(reach: Reach) -> io::Result<VsockStream> {
 }
 
 async fn carry(listener: TcpListener) {
-    while let Ok((mut client, _)) = listener.accept().await {
+    loop {
+        let (client, _) = match listener.accept().await {
+            Ok(taken) => taken,
+            Err(error) => {
+                crate::relay::not_taken(&error).await;
+                continue;
+            }
+        };
         tokio::spawn(async move {
             // The port the client asked for, before its connection was turned to this one. One
             // that came here directly asked for nothing on the Mac.
@@ -98,10 +105,10 @@ async fn carry(listener: TcpListener) {
                 return;
             }
             match reach(Reach::Tcp { port: asked.port() }).await {
-                Ok(mut mac) => {
+                Ok(mac) => {
                     let _ = client.set_nodelay(true);
                     // Either side hanging up ends the connection; there is nothing to report.
-                    let _ = copy_bidirectional(&mut client, &mut mac).await;
+                    let _ = window::relay(mac, client).await;
                 }
                 // Closed as a refused connection is: at once, and not as one that ended well.
                 Err(_) => {
@@ -124,10 +131,17 @@ fn ssh_agent_socket() -> Result<UnixListener> {
 }
 
 async fn lend_ssh_agent(listener: UnixListener) {
-    while let Ok((mut client, _)) = listener.accept().await {
+    loop {
+        let (client, _) = match listener.accept().await {
+            Ok(taken) => taken,
+            Err(error) => {
+                crate::relay::not_taken(&error).await;
+                continue;
+            }
+        };
         tokio::spawn(async move {
-            if let Ok(mut agent) = reach(Reach::SshAgent).await {
-                let _ = copy_bidirectional(&mut client, &mut agent).await;
+            if let Ok(agent) = reach(Reach::SshAgent).await {
+                let _ = window::relay(agent, client).await;
             }
         });
     }
@@ -182,7 +196,14 @@ async fn ask(question: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 async fn answer_streams(listener: TcpListener) {
-    while let Ok((client, _)) = listener.accept().await {
+    loop {
+        let (client, _) = match listener.accept().await {
+            Ok(taken) => taken,
+            Err(error) => {
+                crate::relay::not_taken(&error).await;
+                continue;
+            }
+        };
         tokio::spawn(async move {
             let _ = answer_stream(client).await;
         });

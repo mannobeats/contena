@@ -1,12 +1,11 @@
 //! Which CPU takes each device's interrupts.
 //!
 //! The kernel sends every interrupt of the VM's devices to CPU 0 unless told otherwise, and the
-//! guest runs nothing that tells it. So one CPU handles the network, the disks, the Mac's
-//! folders and the socket device all connections between the Mac and the guest go through, and
-//! when that CPU falls behind, or the Mac doesn't run it for a while, every one of them waits.
-//! Under load that was tens of seconds in which no connection could be opened. Spread out, a
-//! busy disk or network no longer holds up the connections, and the socket device has a CPU of
-//! its own.
+//! guest runs nothing that tells it. So one CPU would handle the network, the disks, the Mac's
+//! folders and the socket device all connections between the Mac and the guest go through.
+//! Spread out, a busy disk or network doesn't queue ahead of the connections, and the socket
+//! device has a CPU of its own. (Connections that stood still under load had another cause:
+//! see `contena_proto::window`.)
 
 /// The virtio device ID of the VM's socket device.
 const SOCKET_DEVICE: u32 = 0x13;

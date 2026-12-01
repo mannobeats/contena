@@ -11,8 +11,13 @@ use crate::api::{ClientCall, EngineNote};
 
 /// Serves clients until one asks the engine to stop, then tells `stopped`.
 pub(crate) async fn serve(listener: UnixListener, engine: Arc<Engine>, stopped: mpsc::Sender<()>) {
-    while let Ok((client, _)) = listener.accept().await {
-        tokio::spawn(answer(client, Arc::clone(&engine), stopped.clone()));
+    loop {
+        match listener.accept().await {
+            Ok((client, _)) => {
+                tokio::spawn(answer(client, Arc::clone(&engine), stopped.clone()));
+            }
+            Err(error) => super::not_taken(&error).await,
+        }
     }
 }
 

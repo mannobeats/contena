@@ -58,8 +58,15 @@ pub(crate) fn run() -> Result<()> {
 /// The guest powers off when the agent ends, so the kernel never ends it when memory runs out;
 /// and its memory stays put however hard the guest is pressed for it, so it answers the engine
 /// as quickly as ever. Neither passes to what it starts: memory locks don't, and each program
-/// it starts writes [`USUAL_OOM`] first. A guest that can't do either still runs.
+/// it starts writes [`USUAL_OOM`] first. A guest that can't do either still runs. It also has
+/// room for a file per connection however many a test suite opens: Linux starts it with 1024.
 fn stay_up() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let room = Some(1 << 20);
+    if setrlimit(Resource::Nofile, Rlimit { current: room, maximum: room }).is_err() {
+        let limit = getrlimit(Resource::Nofile);
+        let _ = setrlimit(Resource::Nofile, Rlimit { current: limit.maximum, ..limit });
+    }
     if let Err(error) = std::fs::write("/proc/self/oom_score_adj", "-1000") {
         crate::log(format_args!("the agent can't keep out of the way of the OOM killer: {error}"));
     }
@@ -115,7 +122,7 @@ async fn serve() -> Result<()> {
     Ok(())
 }
 
-async fn answer(agent: Arc<Agent>, mut calls: mpsc::Receiver<Incoming<EngineCall>>) {
+async fn answer(agent: Arc<Agent>, mut calls: mpsc::UnboundedReceiver<Incoming<EngineCall>>) {
     while let Some(incoming) = calls.recv().await {
         let (call, answer) = incoming.split();
         let agent = Arc::clone(&agent);

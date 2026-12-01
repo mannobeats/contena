@@ -8,11 +8,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use contena_proto::{DOCKER_PORT, FORWARD_PORT};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional};
+use contena_proto::{DOCKER_PORT, FORWARD_PORT, window};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::{UnixListener, UnixStream};
 
-use super::{Activity, Engine, noting_a_wait};
+use super::{Activity, Engine, not_taken, noting_a_wait};
 
 /// Who a socket is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,7 +27,14 @@ pub(crate) enum Use {
 }
 
 pub(crate) async fn serve(listener: UnixListener, engine: Arc<Engine>, used_for: Use) {
-    while let Ok((client, _)) = listener.accept().await {
+    loop {
+        let client = match listener.accept().await {
+            Ok((client, _)) => client,
+            Err(error) => {
+                not_taken(&error).await;
+                continue;
+            }
+        };
         let engine = Arc::clone(&engine);
         tokio::spawn(async move {
             let _ = match used_for {
@@ -47,7 +54,7 @@ async fn work(mut client: UnixStream, engine: &Arc<Engine>) -> io::Result<()> {
         Ok(guest) => guest,
         Err(error) => return refuse(&mut client, &error.to_string()).await,
     };
-    let mut docker =
+    let docker =
         match noting_a_wait("a connection to Docker in the guest", guest.vmm.connect(DOCKER_PORT))
             .await
         {
@@ -58,9 +65,9 @@ async fn work(mut client: UnixStream, engine: &Arc<Engine>) -> io::Result<()> {
                     .await;
             }
         };
-    let mut client = Watched { stream: client, activity: &engine.activity, asked: false };
+    let client = Watched { stream: client, activity: &engine.activity, asked: false };
     // Either side hanging up ends the connection; there is nothing to report.
-    let _ = copy_bidirectional(&mut client, &mut docker).await;
+    let _ = window::relay(docker, client).await;
     Ok(())
 }
 
@@ -68,17 +75,20 @@ async fn watch(mut client: UnixStream, engine: &Engine) -> io::Result<()> {
     let Some(guest) = engine.running() else {
         return refuse(&mut client, "Contena's engine is asleep.").await;
     };
-    let mut docker = guest.vmm.connect(DOCKER_PORT).await.map_err(io::Error::other)?;
-    copy_bidirectional(&mut client, &mut docker).await?;
-    Ok(())
+    let docker = guest.vmm.connect(DOCKER_PORT).await.map_err(io::Error::other)?;
+    window::relay(docker, client).await
 }
 
-/// The guest reads the line that says where the connection goes, so this only joins the two.
-async fn inside(mut client: UnixStream, engine: &Engine) -> io::Result<()> {
+/// The client's first line says where the connection goes; the guest reads it as it is, and
+/// what follows is carried.
+async fn inside(client: UnixStream, engine: &Engine) -> io::Result<()> {
     let Some(guest) = engine.running() else { return Ok(()) };
+    let mut client = BufReader::new(client);
+    let mut line = String::new();
+    client.read_line(&mut line).await?;
     let mut carried = guest.vmm.connect(FORWARD_PORT).await.map_err(io::Error::other)?;
-    copy_bidirectional(&mut client, &mut carried).await?;
-    Ok(())
+    carried.write_all(line.as_bytes()).await?;
+    window::relay(carried, client).await
 }
 
 /// Answers as Docker would, so the `docker` command prints why the engine couldn't start.

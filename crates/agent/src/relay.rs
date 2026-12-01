@@ -4,18 +4,40 @@ use std::io;
 use std::net::SocketAddr;
 
 use contena_agent::daemon::SOCKET;
-use contena_proto::{Forward, Transport, datagram};
-use tokio::io::{AsyncBufReadExt, BufReader, copy_bidirectional};
+use contena_proto::{Forward, Transport, datagram, window};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::{TcpStream, UdpSocket, UnixStream};
 use tokio_vsock::{VsockListener, VsockStream};
 
-/// Every connection is Docker's socket, byte for byte.
+/// Waits before a listener takes the next connection after `error` refused one. Out of files, it
+/// waits a second for some to close and says so; anything else passes at once. Either way the
+/// listener goes on: one that stopped would leave its connections unanswered until a restart.
+pub(crate) async fn not_taken(error: &io::Error) {
+    let out_of_files = [rustix::io::Errno::MFILE, rustix::io::Errno::NFILE]
+        .iter()
+        .any(|code| error.raw_os_error() == Some(code.raw_os_error()));
+    if out_of_files {
+        crate::log("a connection waits: the agent has no files left to take it with");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    } else {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Every connection is Docker's socket, carried with flow control (see [`window`]).
 pub(crate) async fn docker(listener: VsockListener) {
-    while let Ok((mut stream, _)) = listener.accept().await {
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(taken) => taken,
+            Err(error) => {
+                not_taken(&error).await;
+                continue;
+            }
+        };
         tokio::spawn(async move {
-            if let Ok(mut socket) = UnixStream::connect(SOCKET).await {
+            if let Ok(socket) = UnixStream::connect(SOCKET).await {
                 // Either side hanging up ends the connection; there is nothing to report.
-                let _ = copy_bidirectional(&mut stream, &mut socket).await;
+                let _ = window::relay(stream, socket).await;
             }
         });
     }
@@ -23,7 +45,14 @@ pub(crate) async fn docker(listener: VsockListener) {
 
 /// Every connection names where it goes on its first line, then is that connection.
 pub(crate) async fn forward(listener: VsockListener) {
-    while let Ok((stream, _)) = listener.accept().await {
+    loop {
+        let (stream, _) = match listener.accept().await {
+            Ok(taken) => taken,
+            Err(error) => {
+                not_taken(&error).await;
+                continue;
+            }
+        };
         tokio::spawn(async move {
             let _ = carry(stream).await;
         });
@@ -37,9 +66,8 @@ async fn carry(stream: VsockStream) -> io::Result<()> {
     let Forward { transport, to } = serde_json::from_str(&line)?;
     match transport {
         Transport::Tcp => {
-            let mut target = TcpStream::connect(to).await?;
-            copy_bidirectional(&mut stream, &mut target).await?;
-            Ok(())
+            let target = TcpStream::connect(to).await?;
+            window::relay(stream, target).await
         }
         Transport::Udp => datagrams(stream, to).await,
     }

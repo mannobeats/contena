@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "contena-agent"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "contena-proto",
  "rustix",
@@ -1212,7 +1212,7 @@ dependencies = [
 
 [[package]]
 name = "contena-app"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "contena-data",
  "contena-docker",
@@ -1248,7 +1248,7 @@ dependencies = [
 
 [[package]]
 name = "contena-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "contena-docker",
@@ -1260,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "contena-data"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "chrono",
  "clickhouse",
@@ -1285,7 +1285,7 @@ dependencies = [
 
 [[package]]
 name = "contena-docker"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bollard",
  "bytes",
@@ -1305,7 +1305,7 @@ dependencies = [
 
 [[package]]
 name = "contena-engine"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "contena-proto",
  "rustix",
@@ -1325,7 +1325,7 @@ dependencies = [
 
 [[package]]
 name = "contena-kube"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "futures",
  "k8s-openapi",
@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "contena-machines"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bollard",
  "contena-proto",
@@ -1360,7 +1360,7 @@ dependencies = [
 
 [[package]]
 name = "contena-net"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "contena-docker",
  "contena-proto",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "contena-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",

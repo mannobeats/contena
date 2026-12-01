@@ -12,9 +12,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use contena_proto::{DOCKER_PORTS, FORWARD_PORT, Forward, Port, Taken, Transport, datagram};
+use contena_proto::{
+    DOCKER_PORTS, FORWARD_PORT, Forward, Port, Taken, Transport, datagram, window,
+};
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncWriteExt, copy_bidirectional};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
@@ -240,14 +242,21 @@ async fn carried(vmm: &Vmm, transport: Transport, to: SocketAddr) -> io::Result<
 }
 
 async fn serve_tcp(listener: TcpListener, vmm: Arc<Vmm>, target: watch::Receiver<SocketAddr>) {
-    while let Ok((mut client, _)) = listener.accept().await {
+    loop {
+        let client = match listener.accept().await {
+            Ok((client, _)) => client,
+            Err(error) => {
+                super::not_taken(&error).await;
+                continue;
+            }
+        };
         let vmm = Arc::clone(&vmm);
         let to = *target.borrow();
         tokio::spawn(async move {
             let _ = client.set_nodelay(true);
-            if let Ok(mut guest) = carried(&vmm, Transport::Tcp, to).await {
+            if let Ok(guest) = carried(&vmm, Transport::Tcp, to).await {
                 // Either side hanging up ends the connection; there is nothing to report.
-                let _ = copy_bidirectional(&mut client, &mut guest).await;
+                let _ = window::relay(guest, client).await;
             }
         });
     }

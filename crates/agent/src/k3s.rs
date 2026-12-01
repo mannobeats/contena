@@ -21,6 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Doing, Error, Result};
 use crate::serve::Engine;
+use crate::serve::USUAL_OOM;
 use crate::{docker, log};
 
 /// Releases, kept across restarts so each is fetched once, and k3s's own log.
@@ -165,7 +166,9 @@ async fn fetch(version: &str) -> Result<PathBuf> {
 }
 
 fn spawn(binary: &Path) -> Result<Child> {
-    Command::new(binary)
+    Command::new("sh")
+        .args(["-c", &format!("{USUAL_OOM} && exec \"$0\" \"$@\"")])
+        .arg(binary)
         .args(["server", "--docker", "--disable=traefik", "--node-name=contena"])
         .args(["--write-kubeconfig", KUBECONFIG, "--write-kubeconfig-mode=600", "--log", LOG])
         .stdout(Stdio::null())

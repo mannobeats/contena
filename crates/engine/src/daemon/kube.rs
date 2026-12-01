@@ -60,7 +60,7 @@ fn publish(guest: &Guest, ports: &Ports) -> Result<Port> {
             container_ip: local,
             container_port: API,
         };
-        match ports.publish(port, &guest.vmm) {
+        match ports.publish_own(port, &guest.vmm) {
             Ok(()) => return Ok(port),
             Err(error) => reason = error,
         }

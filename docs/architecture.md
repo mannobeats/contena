@@ -26,7 +26,10 @@ contena-engine ──── contena-vmm ──── the guest
   publish. With nothing running in the VM it turns it off (`Asleep`); the next connection to the
   socket boots it again. `contena_engine::Engine` is how the app and `cx` start it, ask its
   status and stop it, over `run/engine.sock`. Every wait on the guest, the helper or a lock has
-  a limit, and one that takes over 10 s says so in `log/engine.log`; signals are taken on a
+  a limit, and one that takes over 10 s says so in `log/engine.log`. A connection into the guest
+  that the helper doesn't hand over in 10 s is asked for again, for up to two minutes, so a
+  client waits through a busy guest rather than being turned away; one handed over after its
+  asker gave up is released at once. Signals are taken on a
   thread of their own, and a watchdog thread logs when the engine's tasks stop running. The app
   stops the engine when it quits.
 - **`contena-vmm`** is the part that speaks to Apple's frameworks. It runs the VM with Apple
@@ -39,7 +42,12 @@ contena-engine ──── contena-vmm ──── the guest
   (`guest/patches`, which says what it is for). The agent mounts the system, starts Docker, and
   listens on three ports of the VM's socket device: calls both ways (`crates/proto`), Docker's
   socket byte for byte, and connections to forward. Docker runs the agent as its port proxy,
-  which is how a published port is listened for on the Mac before its container starts. Every
+  which is how a published port is listened for on the Mac before its container starts. The
+  engine tells the agent which of the ports Docker would choose next are taken on the Mac, and
+  the agent holds them in the guest so Docker passes over them. The guest gives the socket
+  device's interrupts a CPU of their own and spreads the other devices' over the rest: on CPU 0
+  together, a CPU that fell behind held up every connection to the Mac. The agent is never the
+  one the kernel ends when memory runs out, since the guest powers off when it ends. Every
   program the agent runs is listed in `crates/agent/src/programs.rs`; the image build fails when
   the image lacks one (`contena-agent check`).
 - **The Mac, from the guest**: the guest connects to one port the engine listens on, and names

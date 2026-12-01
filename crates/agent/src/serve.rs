@@ -12,7 +12,7 @@ use tokio_vsock::{VMADDR_CID_ANY, VsockAddr, VsockListener};
 use crate::docker::Docker;
 use crate::error::{Doing, Error, Result};
 use crate::k3s::{self, K3s};
-use crate::{mac, publish, relay, system, watching};
+use crate::{mac, publish, relay, system, taken, watching};
 
 /// The engine's end of the control connection, once it has connected.
 #[derive(Clone, Default)]
@@ -35,18 +35,40 @@ struct Agent {
     /// Where the guest sees the Mac's folders, known once it is booted.
     shares: OnceLock<Arc<[String]>>,
     shutdown: mpsc::Sender<()>,
+    taken: taken::Held,
     /// Counts the times the cluster was asked to stop: by a stop, a reset or a shutdown. A start
     /// in progress ends when it changes, so none of them waits for a start that may take minutes.
     cluster_stops: watch::Sender<u64>,
 }
 
+/// What a program the agent starts writes first to be ended like any other when memory runs out,
+/// instead of never as the agent is.
+pub(crate) const USUAL_OOM: &str = "echo 0 > /proc/self/oom_score_adj";
+
 pub(crate) fn run() -> Result<()> {
+    stay_up();
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .doing("start the agent")?
         .block_on(serve())
+}
+
+/// The guest powers off when the agent ends, so the kernel never ends it when memory runs out;
+/// and its memory stays put however hard the guest is pressed for it, so it answers the engine
+/// as quickly as ever. Neither passes to what it starts: memory locks don't, and each program
+/// it starts writes [`USUAL_OOM`] first. A guest that can't do either still runs.
+fn stay_up() {
+    if let Err(error) = std::fs::write("/proc/self/oom_score_adj", "-1000") {
+        crate::log(format_args!("the agent can't keep out of the way of the OOM killer: {error}"));
+    }
+    let locked = rustix::mm::MlockAllFlags::CURRENT
+        | rustix::mm::MlockAllFlags::FUTURE
+        | rustix::mm::MlockAllFlags::ONFAULT;
+    if let Err(error) = rustix::mm::mlockall(locked) {
+        crate::log(format_args!("the agent's memory can't be locked: {error}"));
+    }
 }
 
 async fn serve() -> Result<()> {
@@ -69,6 +91,7 @@ async fn serve() -> Result<()> {
         engine: engine.clone(),
         shares: OnceLock::new(),
         shutdown,
+        taken: taken::Held::default(),
         cluster_stops: watch::Sender::new(0),
     });
     loop {
@@ -123,6 +146,10 @@ async fn answer(agent: Arc<Agent>, mut calls: mpsc::Receiver<Incoming<EngineCall
                 EngineCall::Kubernetes(Kubernetes::Reset) => {
                     agent.stop_kubernetes().await;
                     answer.send(k3s::forget().map_err(|error| error.to_string())).await;
+                }
+                EngineCall::Taken(ports) => {
+                    agent.taken.set(&ports);
+                    answer.send(Ok::<_, String>(())).await;
                 }
                 EngineCall::Shutdown => {
                     agent.cluster_stops.send_modify(|stops| *stops += 1);

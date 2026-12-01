@@ -16,7 +16,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["mount", "net", "process", "system", "time"] }
+rustix = { workspace = true, features = ["mm", "mount", "net", "process", "system", "time"] }
 socket2.workspace = true
 tokio.workspace = true
 tokio-vsock.workspace = true

@@ -132,6 +132,12 @@ pub(crate) async fn boot(
             problem: None,
             serving,
         };
+        // Before Docker starts, so the first port it chooses is one the Mac can listen for.
+        let taken = EngineCall::Taken(ports.taken_ahead());
+        tokio::time::timeout(ANSWER_PATIENCE, guest.agent.call::<_, ()>(&taken)).await.map_err(
+            |_| Error::Engine("The guest didn't answer within 15 seconds.".to_owned()),
+        )??;
+        guest.serving.push(tokio::spawn(hold_taken(guest.agent.clone(), Arc::clone(ports))));
         let boot = EngineCall::Boot(settings(config));
         let asked = guest.agent.call::<_, Booted>(&boot);
         let booted = tokio::time::timeout(BOOT_PATIENCE, asked).await.map_err(|_| {
@@ -281,7 +287,7 @@ fn settings(config: &EngineConfig) -> Boot {
 async fn control(vmm: &Vmm) -> Result<Connection> {
     let started = Instant::now();
     loop {
-        match vmm.connect(CONTROL_PORT).await {
+        match vmm.connect_once(CONTROL_PORT).await {
             Ok(stream) => return Ok(stream),
             Err(Error::Stopped) => return Err(Error::Stopped),
             Err(error) if started.elapsed() > ANSWER_PATIENCE => {
@@ -291,6 +297,23 @@ async fn control(vmm: &Vmm) -> Result<Connection> {
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
         }
+    }
+}
+
+/// How often the ports Docker will choose next are looked at on the Mac when it chooses none.
+const LOOK_FOR_TAKEN: Duration = Duration::from_secs(3);
+
+/// Keeps the agent holding the ports Docker will choose next that are taken on the Mac: looked
+/// at whenever Docker chooses one, and every few seconds for a program on the Mac that took one
+/// meanwhile. The agent is told each time, so a port it couldn't hold before is tried again.
+async fn hold_taken(agent: Caller, ports: Arc<Ports>) {
+    loop {
+        tokio::select! {
+            () = ports.chose.notified() => {}
+            () = tokio::time::sleep(LOOK_FOR_TAKEN) => {}
+        }
+        let taken = EngineCall::Taken(ports.taken_ahead());
+        let _ = tokio::time::timeout(LOOK_FOR_TAKEN, agent.call::<_, ()>(&taken)).await;
     }
 }
 
@@ -311,7 +334,7 @@ async fn answer(
         let done = match call {
             AgentCall::Publish(port) => ports.publish(port, &vmm),
             AgentCall::Unpublish(port) => {
-                ports.unpublish(&port);
+                ports.unpublish(&port).await;
                 Ok(())
             }
             AgentCall::Watch(folders) => {

@@ -12,7 +12,7 @@ use contena_proto::{DOCKER_PORT, FORWARD_PORT};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf, copy_bidirectional};
 use tokio::net::{UnixListener, UnixStream};
 
-use super::{Activity, Engine};
+use super::{Activity, Engine, noting_a_wait};
 
 /// Who a socket is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,20 +41,21 @@ pub(crate) async fn serve(listener: UnixListener, engine: Arc<Engine>, used_for:
 
 async fn work(mut client: UnixStream, engine: &Arc<Engine>) -> io::Result<()> {
     engine.activity.touch();
-    let guest = match engine.wake().await {
+    let guest = match noting_a_wait("a Docker connection waiting for the VM", engine.wake()).await {
         Ok(guest) => guest,
-        Err(error) => {
-            let reason = format!("Contena's engine couldn't start. {error}");
-            return refuse(&mut client, &reason).await;
-        }
+        Err(error) => return refuse(&mut client, &error.to_string()).await,
     };
-    let mut docker = match guest.vmm.connect(DOCKER_PORT).await {
-        Ok(docker) => docker,
-        Err(error) => {
-            tracing::warn!("a connection to Docker couldn't reach the guest: {error}");
-            return refuse(&mut client, "Docker in Contena's engine couldn't be reached.").await;
-        }
-    };
+    let mut docker =
+        match noting_a_wait("a connection to Docker in the guest", guest.vmm.connect(DOCKER_PORT))
+            .await
+        {
+            Ok(docker) => docker,
+            Err(error) => {
+                tracing::warn!("a connection to Docker couldn't reach the guest: {error}");
+                return refuse(&mut client, "Docker in Contena's engine couldn't be reached.")
+                    .await;
+            }
+        };
     let mut client = Watched { stream: client, activity: &engine.activity, asked: false };
     // Either side hanging up ends the connection; there is nothing to report.
     let _ = copy_bidirectional(&mut client, &mut docker).await;

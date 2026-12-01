@@ -29,7 +29,7 @@ async fn answer(client: UnixStream, engine: Arc<Engine>, stopped: mpsc::Sender<(
                 let engine = Arc::clone(&engine);
                 tokio::spawn(async move {
                     let started =
-                        engine.wake().await.map(|_| ()).map_err(|error| error.to_string());
+                        engine.start().await.map(|_| ()).map_err(|error| error.to_string());
                     answer.send(started).await;
                 });
             }

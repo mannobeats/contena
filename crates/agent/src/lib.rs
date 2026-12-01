@@ -9,3 +9,4 @@ pub mod kube;
 pub mod memory;
 pub mod network;
 pub mod ports;
+pub mod programs;

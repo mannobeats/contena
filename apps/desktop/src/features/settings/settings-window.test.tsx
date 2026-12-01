@@ -16,12 +16,17 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
   sendNotification: vi.fn(),
 }));
 
-function renderSection(section: SettingsPane, phase: EnginePhase = "running") {
+function renderSection(
+  section: SettingsPane,
+  phase: EnginePhase = "running",
+  problem: string | null = null,
+) {
   const calls = mockCommands({
     settingsPane: () => section,
     engineStatus: () =>
       engineFixture({
         phase,
+        problem,
         vm: {
           cpus: 4,
           memory: { ceilingBytes: 8 * 1024 ** 3, allowedBytes: 1024 ** 3, usedBytes: 1024 ** 3 },
@@ -149,6 +154,13 @@ describe("SettingsWindow", () => {
     );
     await userEvent.click(await screen.findByRole("button", { name: "Restart engine" }));
     await waitFor(() => expect(commandsOf(calls)).toContain("engineRestart"));
+  });
+
+  it("says when the engine started without the disk size it was given", async () => {
+    const problem =
+      "The data disk couldn't grow to 156 GB and stays at 100 GB: resize2fs failed (exit status: 1)";
+    renderSection("engine", "running", problem);
+    expect(await screen.findByText(problem)).toBeDefined();
   });
 
   it("says a saved change applies at the next start while the engine is stopped", async () => {

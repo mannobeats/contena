@@ -37,13 +37,16 @@ FROM alpine:${ALPINE} AS image
 RUN apk add --no-cache erofs-utils
 # Assembled under /rootfs, not as this stage's own root: a build step can't replace the
 # /etc/resolv.conf and /etc/hosts Docker mounts into it.
+# e2fsprogs makes the data disk's filesystem; e2fsprogs-extra has resize2fs, which grows it.
 RUN apk add --root /rootfs --initdb --no-cache --keys-dir /etc/apk/keys \
       --repositories-file /etc/apk/repositories \
-      alpine-baselayout busybox ca-certificates-bundle curl e2fsprogs git iptables
+      alpine-baselayout busybox ca-certificates-bundle curl e2fsprogs e2fsprogs-extra git iptables
 COPY --from=docker /out/ /rootfs/usr/local/bin/
 COPY --from=agent contena-agent /rootfs/sbin/contena-agent
 COPY rootfs/ /rootfs/
 # Docker runs the agent under this name for each published port (see crates/agent/src/proxy.rs).
+# A program the agent needs that no package brings fails the build here, not the guest's start.
+RUN chroot /rootfs /sbin/contena-agent check
 RUN ln -s /sbin/contena-agent /rootfs/usr/local/bin/contena-port-proxy \
     && ln -s ../../etc/os-release /rootfs/usr/lib/os-release \
     && rm -rf /rootfs/var/cache/apk /rootfs/etc/resolv.conf \

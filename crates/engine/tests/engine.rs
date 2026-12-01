@@ -435,3 +435,174 @@ async fn sleeps_and_keeps_data(engine: &Engine, docker: &Docker) -> Outcome {
     drop(hold);
     phase_becomes(engine, Phase::Asleep, Duration::from_secs(30)).await
 }
+
+/// An engine in a home of its own, small and awake, for the scenarios below.
+async fn small_engine(folder: &Path, disk_gib: u16) -> Outcome<(Engine, Docker)> {
+    let home = Home::at(folder.join("home"));
+    let config = EngineConfig {
+        cpus: 2,
+        memory_gib: 2,
+        disk_gib,
+        sleep_when_idle: false,
+        ..EngineConfig::default()
+    };
+    config.save(&home.config_file())?;
+    let engine = Engine::locate(home.clone(), Some(&engine_program()?));
+    ensure!(engine.status().await.phase == Phase::Stopped, "an engine already runs here");
+    let docker = Docker::new(&home);
+    Ok((engine, docker))
+}
+
+/// The size of the filesystem containers live on, in GiB.
+async fn data_gib(docker: &Docker) -> Outcome<f64> {
+    let blocks = docker.ok(&["run", "--rm", "alpine", "sh", "-c", "df -k / | tail -1"]).await?;
+    let kib: f64 = blocks.split_whitespace().nth(1).ok_or("df said nothing")?.parse()?;
+    Ok(kib / f64::from(1 << 20))
+}
+
+/// The engine's process, as its lock names it, and its VM helper's.
+fn processes(home: &Home) -> Outcome<(i32, i32)> {
+    let engine = std::fs::read_to_string(home.engine_lock())?.trim().parse()?;
+    let settings = home.run().join("vm.json");
+    let found = std::process::Command::new("pgrep").arg("-f").arg(&settings).output()?;
+    let helper = String::from_utf8_lossy(&found.stdout).trim().parse()?;
+    Ok((engine, helper))
+}
+
+fn signal(pid: i32, name: &str) -> Outcome {
+    let sent =
+        std::process::Command::new("kill").arg(format!("-{name}")).arg(pid.to_string()).status()?;
+    ensure!(sent.success(), "kill -{name} {pid} failed");
+    Ok(())
+}
+
+fn alive(pid: i32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Waits until neither process runs any more, for at most `within`.
+async fn both_end(engine: i32, helper: i32, within: Duration) -> Outcome<Duration> {
+    let started = Instant::now();
+    while alive(engine) || alive(helper) {
+        if started.elapsed() > within {
+            // Leave nothing behind for the next test, then fail.
+            let _ = signal(engine, "KILL");
+            let _ = signal(helper, "KILL");
+            return Err(format!(
+                "after {within:?} the engine {} and its helper {}",
+                if alive(engine) { "still runs" } else { "is gone" },
+                if alive(helper) { "still runs" } else { "is gone" },
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Ok(started.elapsed())
+}
+
+/// A disk made larger in the settings is larger in the guest at the next start, with everything
+/// on it still there. Its filesystem used to be grown with a program the guest didn't have, and
+/// the guest then couldn't start at all.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
+async fn grows_the_data_disk_and_keeps_what_is_on_it() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let (engine, docker) = small_engine(folder.path(), 4).await?;
+    let outcome = async {
+        engine.start().await?;
+        let before = data_gib(&docker).await?;
+        ensure!((3.5..=4.0).contains(&before), "a 4 GB disk holds {before:.2} GB");
+        docker.ok(&["volume", "create", "kept"]).await?;
+        docker
+            .ok(&[
+                "run",
+                "--rm",
+                "-v",
+                "kept:/kept",
+                "alpine",
+                "sh",
+                "-c",
+                "echo here > /kept/note",
+            ])
+            .await?;
+        engine.stop().await?;
+
+        let home = engine.home();
+        let grown = EngineConfig {
+            disk_gib: 6,
+            ..EngineConfig::load(&home.config_file())?.ok_or("no settings")?
+        };
+        grown.save(&home.config_file())?;
+        engine.start().await?;
+        let status = engine.status().await;
+        ensure!(status.phase == Phase::Running, "not running after growing: {status:?}");
+        ensure!(status.problem.is_none(), "it started with a problem: {:?}", status.problem);
+        let after = data_gib(&docker).await?;
+        ensure!((5.5..=6.0).contains(&after), "the grown 6 GB disk holds {after:.2} GB");
+        let note =
+            docker.ok(&["run", "--rm", "-v", "kept:/kept", "alpine", "cat", "/kept/note"]).await?;
+        ensure!(note == "here", "the volume's file came back as {note:?}");
+        Ok(())
+    }
+    .await;
+    engine.stop().await?;
+    outcome
+}
+
+/// SIGTERM stops the engine and its VM even when the VM helper has stopped answering, as a
+/// stuck one would: the engine stops what it can and the helper goes with it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
+async fn sigterm_stops_the_engine_whose_helper_is_stuck() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let (engine, _) = small_engine(folder.path(), 4).await?;
+    engine.start().await?;
+    let (pid, helper) = processes(engine.home())?;
+    signal(helper, "STOP")?;
+    signal(pid, "TERM")?;
+    both_end(pid, helper, Duration::from_secs(90)).await?;
+    ensure!(engine.status().await.phase == Phase::Stopped, "the engine still answers");
+    Ok(())
+}
+
+/// A second SIGTERM while the engine stops ends it and its VM at once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
+async fn a_second_sigterm_ends_the_engine_at_once() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let (engine, _) = small_engine(folder.path(), 4).await?;
+    engine.start().await?;
+    let (pid, helper) = processes(engine.home())?;
+    // A stuck helper makes the first stop take long enough for a second signal to land.
+    signal(helper, "STOP")?;
+    signal(pid, "TERM")?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    signal(pid, "TERM")?;
+    both_end(pid, helper, Duration::from_secs(5)).await?;
+    Ok(())
+}
+
+/// Stopping an engine that answers nobody, as quitting the app does, still ends it and its VM.
+/// The engine here is frozen, so no signal but SIGKILL reaches it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
+async fn stopping_an_engine_that_answers_nobody_ends_it() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let (engine, _) = small_engine(folder.path(), 4).await?;
+    engine.start().await?;
+    let (pid, helper) = processes(engine.home())?;
+    signal(pid, "STOP")?;
+    // Its own limit of 80 s for the stop, then 5 s for each of three signals.
+    let Ok(stopped) = tokio::time::timeout(Duration::from_secs(110), engine.stop()).await else {
+        let _ = signal(pid, "KILL");
+        let _ = signal(helper, "KILL");
+        return Err("stopping an engine that answers nobody never ended".into());
+    };
+    both_end(pid, helper, Duration::from_secs(15)).await?;
+    stopped?;
+    Ok(())
+}

@@ -39,7 +39,8 @@ pub(crate) enum EnginePhase {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EngineStatus {
     pub(crate) phase: EnginePhase,
-    /// Why the engine is `Broken`, in its own words.
+    /// Why the engine is `Broken`, in its own words. While it runs, something that went wrong
+    /// as it started without stopping it, such as a data disk that couldn't grow.
     pub(crate) problem: Option<String>,
     pub(crate) vm: Option<Vm>,
     pub(crate) kubernetes: ClusterState,
@@ -63,6 +64,22 @@ pub(crate) async fn start_with_app(app: AppHandle) {
     }
     if let Err(error) = state.engine.start(&app).await {
         tracing::warn!("the engine didn't start with the app: {}", error.message);
+    }
+}
+
+/// Quitting Contena stops its engine: containers stop, the VM writes its disk out and powers
+/// off. The app's windows go first, so it is gone for the user while that happens; an engine
+/// that doesn't stop in time is ended (see `contena_engine::Engine::stop`).
+pub(crate) fn stop_with_app(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.engine.is_external() {
+        return;
+    }
+    for window in app.webview_windows().values() {
+        let _ = window.hide();
+    }
+    if let Err(error) = tauri::async_runtime::block_on(state.engine.own.stop()) {
+        tracing::warn!("the engine didn't stop with the app: {error}");
     }
 }
 

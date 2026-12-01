@@ -35,6 +35,25 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 
+/// How long the helper gets to take a request, and to hand over a connection. It answers in
+/// milliseconds; one that takes this long is stuck, and waiting on would stall whoever asked.
+const HELPER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The helpers this engine started that still run, by process ID, so an engine that must end
+/// at once can take their VMs down with it.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Kills every helper still running, and so its VM. For an engine that must end now: the guest
+/// gets no chance to write its disk out.
+pub(crate) fn kill_all() {
+    for pid in RUNNING.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+        let pid = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 /// The VM the helper is asked to run.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -107,6 +126,9 @@ type Waiting = HashMap<u64, oneshot::Sender<Result<OwnedFd>>>;
 struct Link {
     socket: UnixStream,
     writing: tokio::sync::Mutex<()>,
+    /// Set when a request was cut off part way: the helper would read what follows as the rest
+    /// of it, so nothing more is sent.
+    broken: std::sync::atomic::AtomicBool,
     /// `None` once the helper is gone, so a late `connect` fails instead of waiting forever.
     waiting: Mutex<Option<Waiting>>,
     next: AtomicU64,
@@ -172,6 +194,8 @@ pub(crate) struct Vmm {
     accepted: Mutex<Option<mpsc::UnboundedReceiver<Connection>>>,
     changes: Mutex<Option<mpsc::UnboundedReceiver<Vec<FileEvent>>>>,
     tasks: [JoinHandle<()>; 3],
+    /// The helper's process ID, in [`RUNNING`] until the helper is gone.
+    pid: Option<u32>,
 }
 
 impl Drop for Vmm {
@@ -179,7 +203,15 @@ impl Drop for Vmm {
         for task in &self.tasks {
             task.abort();
         }
+        // The helper is killed with the task that waited for it, which can no longer say so.
+        forget(self.pid);
     }
+}
+
+/// Takes a helper that ended off [`RUNNING`], so its process ID, which the system may hand to
+/// another process, is never signalled.
+fn forget(pid: Option<u32>) {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner).retain(|&running| Some(running) != pid);
 }
 
 impl Vmm {
@@ -196,9 +228,12 @@ impl Vmm {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| Error::Engine(format!("The VM helper didn't start: {error}")))?;
+        let pid = child.id();
+        RUNNING.lock().unwrap_or_else(PoisonError::into_inner).extend(pid);
         let link = Arc::new(Link {
             socket: UnixStream::from_std(ours)?,
             writing: tokio::sync::Mutex::new(()),
+            broken: std::sync::atomic::AtomicBool::new(false),
             waiting: Mutex::new(Some(Waiting::new())),
             next: AtomicU64::new(1),
         });
@@ -211,6 +246,7 @@ impl Vmm {
         let reading = tokio::spawn(read(Arc::clone(&link), events));
         let exiting = tokio::spawn(async move {
             let status = child.wait().await;
+            forget(pid);
             // The helper says why it stops before it exits; this only speaks when it couldn't.
             set_power.send_if_modified(|power| {
                 let already_off = matches!(power, Power::Off(_));
@@ -233,7 +269,8 @@ impl Vmm {
         });
         let accepted = Mutex::new(Some(accepted));
         let tasks = [reading, exiting, releasing];
-        Ok(Self { link, power, released, accepted, changes: Mutex::new(Some(file_events)), tasks })
+        let file_events = Mutex::new(Some(file_events));
+        Ok(Self { link, power, released, accepted, changes: file_events, tasks, pid })
     }
 
     /// What the Mac reports about the watched folders, a batch at a time, oldest first. There is
@@ -280,9 +317,26 @@ impl Vmm {
             Some(waiting) => waiting.insert(id, answer),
             None => return Err(Error::Stopped),
         };
-        self.link.send(&Request::Connect { id, port }).await?;
-        let descriptor = answered.await.map_err(|_| Error::Stopped)??;
-        Ok(Connection::new(descriptor, id, self.released.clone())?)
+        let asked = async {
+            self.link.send(&Request::Connect { id, port }).await?;
+            answered.await.map_err(|_| Error::Stopped)?
+        };
+        let descriptor = tokio::time::timeout(HELPER_PATIENCE, asked).await.unwrap_or_else(|_| {
+            tracing::warn!(
+                port,
+                "the VM helper didn't hand over a connection within {HELPER_PATIENCE:?}"
+            );
+            Err(Error::Engine(format!(
+                "The VM helper didn't open a connection to the guest within {} seconds.",
+                HELPER_PATIENCE.as_secs()
+            )))
+        });
+        if descriptor.is_err() {
+            // An answer that comes after all is dropped, and its descriptor closed with it.
+            let mut waiting = self.link.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+            waiting.as_mut().map(|waiting| waiting.remove(&id));
+        }
+        Ok(Connection::new(descriptor?, id, self.released.clone())?)
     }
 
     /// Asks the guest to run in `bytes` of memory.
@@ -297,13 +351,31 @@ impl Vmm {
 }
 
 impl Link {
+    /// Hands the helper a request. A helper that stops reading them fills the socket between
+    /// the two; after [`HELPER_PATIENCE`] the request fails rather than wait for it forever.
     async fn send(&self, request: &Request) -> Result<()> {
         let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
-        let _writing = self.writing.lock().await;
+        let deadline = tokio::time::Instant::now() + HELPER_PATIENCE;
+        let stuck = || {
+            tracing::warn!("the VM helper hasn't read a request in {HELPER_PATIENCE:?}");
+            Error::Engine("The VM helper stopped answering.".to_owned())
+        };
+        let _writing =
+            tokio::time::timeout_at(deadline, self.writing.lock()).await.map_err(|_| stuck())?;
+        if self.broken.load(Ordering::Relaxed) {
+            return Err(Error::Engine("The VM helper stopped answering.".to_owned()));
+        }
         let mut sent = 0;
         while sent < line.len() {
-            self.socket.writable().await.map_err(|_| Error::Stopped)?;
+            let Ok(writable) = tokio::time::timeout_at(deadline, self.socket.writable()).await
+            else {
+                if sent > 0 {
+                    self.broken.store(true, Ordering::Relaxed);
+                }
+                return Err(stuck());
+            };
+            writable.map_err(|_| Error::Stopped)?;
             match self.socket.try_write(&line[sent..]) {
                 Ok(count) => sent += count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}

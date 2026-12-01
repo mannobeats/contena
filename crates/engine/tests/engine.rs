@@ -683,11 +683,14 @@ async fn published(docker: &Docker, name: &str) -> Outcome<u16> {
     let said = docker.ok(&["port", name, "80/tcp"]).await?;
     let port: u16 = said.rsplit(':').next().ok_or("docker port said nothing")?.parse()?;
     let asked = Instant::now();
-    while http_status(port).await.ok().as_deref() != Some("HTTP/1.1 200 OK") {
+    loop {
+        let status = tokio::time::timeout(Duration::from_secs(2), http_status(port)).await;
+        if matches!(status, Ok(Ok(line)) if line == "HTTP/1.1 200 OK") {
+            return Ok(port);
+        }
         ensure!(asked.elapsed() < Duration::from_secs(10), "nginx never answered on {port}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    Ok(port)
 }
 
 /// A guest that stops answering for longer than a connection is waited for, as one did under
@@ -696,12 +699,18 @@ async fn published(docker: &Docker, name: &str) -> Outcome<u16> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
 async fn clients_wait_through_a_guest_that_stalls() -> Outcome {
-    let others = vm_processes()?;
     let folder = tempfile::tempdir()?;
     let (engine, docker) = small_engine(folder.path(), 8).await?;
     engine.start().await?;
     docker.ok(&["version"]).await?;
-    let ours: Vec<i32> = vm_processes()?.into_iter().filter(|pid| !others.contains(pid)).collect();
+    // The VM's process is the one with this engine's data disk open.
+    let disk = engine.home().data_disk();
+    let opened = std::process::Command::new("lsof").arg("-t").arg(&disk).output()?;
+    let opened: Vec<i32> = String::from_utf8_lossy(&opened.stdout)
+        .lines()
+        .filter_map(|pid| pid.parse().ok())
+        .collect();
+    let ours: Vec<i32> = vm_processes()?.into_iter().filter(|pid| opened.contains(pid)).collect();
     let outcome = match ours.as_slice() {
         [vm] => waits_through_a_stall(engine.home().docker_socket(), *vm).await,
         _ => Err(format!("this engine's VM process isn't known among {ours:?}").into()),
@@ -796,8 +805,10 @@ async fn connections_stay_quick_under_load() -> Outcome {
             let mut loaded: Vec<&Sample> =
                 samples.iter().filter(|sample| sample.probe == probe).collect();
             loaded.sort_by_key(|sample| sample.took);
+            let Some(slowest) = loaded.last().map(|sample| sample.took) else {
+                return Some(format!("{probe:?}: nothing was asked under load"));
+            };
             let failed = loaded.iter().filter(|sample| !sample.answered).count();
-            let slowest = loaded.last()?.took;
             let too_slow = probe != Probe::List && slowest > QUICK_UNDER_LOAD;
             (failed > 0 || too_slow)
                 .then(|| format!("{probe:?}: {failed} failed, the slowest took {slowest:?}"))

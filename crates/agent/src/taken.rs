@@ -19,7 +19,8 @@ use crate::log;
 pub(crate) struct Held(Mutex<HashMap<(Transport, u16), Socket>>);
 
 impl Held {
-    /// Holds exactly the ports of `taken`, letting go of the ones no longer in it.
+    /// Holds exactly the ports of `taken`, letting go of the ones no longer in it. One that can't
+    /// be held now, as while a socket of the guest's own has it, is tried again next time.
     pub(crate) fn set(&self, taken: &Taken) {
         let wanted: Vec<(Transport, u16)> = taken
             .tcp

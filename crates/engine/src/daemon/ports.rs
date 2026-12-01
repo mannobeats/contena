@@ -255,11 +255,15 @@ async fn serve_tcp(listener: TcpListener, vmm: Arc<Vmm>, target: watch::Receiver
 
 /// Each sender gets its own connection into the guest, so the container's answers find their way
 /// back to it.
+/// Each sender's connection is a task of this one's, so all of them, and the socket they share,
+/// end with it.
 async fn serve_udp(socket: Arc<UdpSocket>, vmm: Arc<Vmm>, target: watch::Receiver<SocketAddr>) {
     let senders: Arc<Mutex<HashMap<SocketAddr, tokio::sync::mpsc::Sender<Vec<u8>>>>> =
         Arc::default();
+    let mut carrying = tokio::task::JoinSet::new();
     let mut packet = vec![0; datagram::MAX];
     while let Ok((length, sender)) = socket.recv_from(&mut packet).await {
+        while carrying.try_join_next().is_some() {}
         let known = senders.lock().unwrap_or_else(PoisonError::into_inner).get(&sender).cloned();
         let queue = if let Some(queue) = known {
             queue
@@ -269,7 +273,7 @@ async fn serve_udp(socket: Arc<UdpSocket>, vmm: Arc<Vmm>, target: watch::Receive
             senders.lock().unwrap_or_else(PoisonError::into_inner).insert(sender, queue.clone());
             let (socket, vmm, senders) =
                 (Arc::clone(&socket), Arc::clone(&vmm), Arc::clone(&senders));
-            tokio::spawn(async move {
+            carrying.spawn(async move {
                 let _ = carry_udp(&socket, &vmm, sender, to, queued).await;
                 senders.lock().unwrap_or_else(PoisonError::into_inner).remove(&sender);
             });

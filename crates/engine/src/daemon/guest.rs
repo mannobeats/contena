@@ -322,7 +322,7 @@ async fn hold_taken(agent: Caller, ports: Arc<Ports>) {
 /// cutting its power before that loses what it was writing. Only a guest that stays on long
 /// after it stopped talking, as one that restarted itself would, has its power cut.
 async fn answer(
-    mut calls: mpsc::Receiver<Incoming<AgentCall>>,
+    mut calls: mpsc::UnboundedReceiver<Incoming<AgentCall>>,
     ports: Arc<Ports>,
     vmm: Arc<Vmm>,
     watching: Watching,

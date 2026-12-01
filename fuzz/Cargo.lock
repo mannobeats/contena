@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "contena-docker"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "bollard",
  "bytes",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "contena-net"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "contena-docker",
  "contena-proto",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "contena-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",

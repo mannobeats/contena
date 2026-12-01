@@ -118,14 +118,20 @@ impl Answer {
 
 /// Starts speaking over `reader` and `writer`. The returned receiver yields the other side's calls
 /// and ends when the connection does. Dropping it hangs up, so keep it for as long as you call.
-pub fn open<R, W, Theirs>(reader: R, writer: W) -> (Caller, mpsc::Receiver<Incoming<Theirs>>)
+///
+/// Calls wait in the receiver however many come, so the connection is always read: between the
+/// engine and the guest, a connection left unread holds up every other one.
+pub fn open<R, W, Theirs>(
+    reader: R,
+    writer: W,
+) -> (Caller, mpsc::UnboundedReceiver<Incoming<Theirs>>)
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
     Theirs: DeserializeOwned + Send + 'static,
 {
     let (lines, outgoing) = mpsc::channel(64);
-    let (calls, incoming) = mpsc::channel(64);
+    let (calls, incoming) = mpsc::unbounded_channel();
     let waiting = Arc::new(Mutex::new(Some(Waiting::new())));
     tokio::spawn(write(writer, outgoing));
     tokio::spawn(read(reader, lines.clone(), calls, Arc::clone(&waiting)));
@@ -148,7 +154,7 @@ async fn write<W: AsyncWrite + Unpin>(mut writer: W, mut outgoing: mpsc::Receive
 async fn read<R, Theirs>(
     reader: R,
     lines: mpsc::Sender<Outgoing>,
-    calls: mpsc::Sender<Incoming<Theirs>>,
+    calls: mpsc::UnboundedSender<Incoming<Theirs>>,
     waiting: Arc<Mutex<Option<Waiting>>>,
 ) where
     R: AsyncRead + Unpin,
@@ -165,7 +171,7 @@ async fn read<R, Theirs>(
         match body {
             Body::Call(value) => match serde_json::from_value(value) {
                 Ok(call) => {
-                    if calls.send(Incoming { call, id, lines: lines.clone() }).await.is_err() {
+                    if calls.send(Incoming { call, id, lines: lines.clone() }).is_err() {
                         break;
                     }
                 }
@@ -199,7 +205,7 @@ mod tests {
 
     use super::*;
 
-    type Calls = mpsc::Receiver<Incoming<String>>;
+    type Calls = mpsc::UnboundedReceiver<Incoming<String>>;
 
     fn pair() -> ((Caller, Calls), (Caller, Calls)) {
         let (left, right) = duplex(4096);

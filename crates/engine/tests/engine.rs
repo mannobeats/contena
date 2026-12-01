@@ -754,6 +754,61 @@ async fn waits_through_a_stall(socket: PathBuf, vm: i32) -> Outcome {
     Ok(())
 }
 
+/// A client on the Mac that stops reading a stream, as a test suite that waited for a log line
+/// and kept the stream open does, holds up only that stream. Every connection between the Mac and
+/// the guest used to wait for it: a Docker ping took as long as the client didn't read.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the VM helper, the guest and the Docker CLI; see the top of this file"]
+async fn a_client_that_stops_reading_holds_up_nobody_else() -> Outcome {
+    let folder = tempfile::tempdir()?;
+    let (engine, docker) = small_engine(folder.path(), 8).await?;
+    engine.start().await?;
+    let outcome = stalled_streams(&engine, &docker).await;
+    engine.stop().await?;
+    outcome
+}
+
+async fn stalled_streams(engine: &Engine, docker: &Docker) -> Outcome {
+    let port = free_port().await?;
+    let publish = format!("127.0.0.1:{port}:8080");
+    let spew = "while :; do yes | nc -l -p 8080; done";
+    docker.ok(&["run", "-d", "--name", "spew", "-p", &publish, "alpine", "sh", "-c", spew]).await?;
+    let chatty = docker.ok(&["run", "-d", "--name", "chatty", "alpine", "yes"]).await?;
+    // A published port's stream, read a little and then not at all.
+    let mut stream = None;
+    for _ in 0..100 {
+        if let Ok(mut connected) = TcpStream::connect(("127.0.0.1", port)).await {
+            let mut first = [0; 16];
+            if connected.read_exact(&mut first).await.is_ok() {
+                stream = Some(connected);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _stream = stream.ok_or("the published port never streamed")?;
+    // And a container's log, followed over Docker's socket, likewise.
+    let mut logs = tokio::net::UnixStream::connect(engine.home().docker_socket()).await?;
+    let follow =
+        format!("GET /containers/{chatty}/logs?follow=1&stdout=1 HTTP/1.1\r\nHost: docker\r\n\r\n");
+    logs.write_all(follow.as_bytes()).await?;
+    let mut first = [0; 64];
+    logs.read_exact(&mut first).await?;
+    let target = Target { socket: engine.home().docker_socket(), port: 0 };
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        let asked = Instant::now();
+        let answered = tokio::time::timeout(Duration::from_secs(30), target.ask(Probe::Ping)).await;
+        let took = asked.elapsed();
+        ensure!(matches!(answered, Ok(Ok(true))), "Docker didn't answer while a stream stood");
+        ensure!(took < Duration::from_secs(2), "Docker took {took:?} while a stream stood");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(logs);
+    docker.ok(&["rm", "-f", "spew", "chatty"]).await?;
+    Ok(())
+}
+
 /// How long [`connections_stay_quick_under_load`] keeps the guest busy. `CONTENA_LOAD_SECONDS`
 /// changes it.
 const LOAD: Duration = Duration::from_secs(150);

@@ -22,7 +22,14 @@ pub(crate) fn bind() -> Result<UnixListener> {
 }
 
 pub(crate) async fn listen(listener: UnixListener, engine: Engine) {
-    while let Ok((proxy, _)) = listener.accept().await {
+    loop {
+        let (proxy, _) = match listener.accept().await {
+            Ok(taken) => taken,
+            Err(error) => {
+                crate::relay::not_taken(&error).await;
+                continue;
+            }
+        };
         let engine = engine.clone();
         tokio::spawn(async move {
             let _ = publish(proxy, &engine).await;

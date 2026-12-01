@@ -41,12 +41,16 @@ contena-engine ──── contena-vmm ──── the guest
   agent as process 1. The kernel is the LTS release with one patch of ours
   (`guest/patches`, which says what it is for). The agent mounts the system, starts Docker, and
   listens on three ports of the VM's socket device: calls both ways (`crates/proto`), Docker's
-  socket byte for byte, and connections to forward. Docker runs the agent as its port proxy,
+  socket, and connections to forward. Every connection the engine and the agent carry for
+  someone else goes with flow control of its own (`contena_proto::window`): each end reads its
+  connection as soon as anything arrives and sends no more than a window ahead of what the other
+  end has passed on. Apple's socket device holds a guest CPU, and with it every connection to the
+  Mac, whenever the Mac's end of any one connection is left unread, as one whose client stopped
+  reading a stream would be. Docker runs the agent as its port proxy,
   which is how a published port is listened for on the Mac before its container starts. The
   engine tells the agent which of the ports Docker would choose next are taken on the Mac, and
-  the agent holds them in the guest so Docker passes over them. The guest gives the socket
-  device's interrupts a CPU of their own and spreads the other devices' over the rest: on CPU 0
-  together, a CPU that fell behind held up every connection to the Mac. The agent is never the
+  the agent holds them in the guest so Docker passes over them. The guest spreads the devices'
+  interrupts over its CPUs, the socket device's on one of their own. The agent is never the
   one the kernel ends when memory runs out, since the guest powers off when it ends. Every
   program the agent runs is listed in `crates/agent/src/programs.rs`; the image build fails when
   the image lacks one (`contena-agent check`).

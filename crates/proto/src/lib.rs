@@ -8,6 +8,7 @@
 
 pub mod datagram;
 pub mod rpc;
+pub mod window;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 

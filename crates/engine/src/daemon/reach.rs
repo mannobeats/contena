@@ -7,8 +7,8 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
-use contena_proto::{REACHED, Reach};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, copy_bidirectional};
+use contena_proto::{REACHED, Reach, window};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 
@@ -30,15 +30,15 @@ async fn carry(guest: Connection) -> io::Result<()> {
     guest.read_line(&mut line).await?;
     match serde_json::from_str(&line)? {
         Reach::SshAgent => {
-            let mut agent = UnixStream::connect(ssh_agent()?).await?;
+            let agent = UnixStream::connect(ssh_agent()?).await?;
             guest.write_u8(REACHED).await?;
-            copy_bidirectional(&mut guest, &mut agent).await?;
+            window::relay(guest, agent).await?;
         }
         Reach::Tcp { port } => {
-            let mut server = local(port).await?;
+            let server = local(port).await?;
             server.set_nodelay(true)?;
             guest.write_u8(REACHED).await?;
-            copy_bidirectional(&mut guest, &mut server).await?;
+            window::relay(guest, server).await?;
         }
     }
     Ok(())

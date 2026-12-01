@@ -11,7 +11,7 @@
   name, the SSH agent, changes to the Mac's files as containers see and hear of them, sleeping
   and waking, that nothing written is lost over a stop, a data disk that grows with what is on
   it, a stop that ends however stuck the engine or its helper is, a client connected to Docker
-  keeping the VM awake, clients waiting through a guest that stalls (its VM process stopped for 15 s) instead of being turned away, a port Docker chooses being free on the Mac, and connections opening
+  keeping the VM awake, a client that stops reading a stream holding up nobody else, clients waiting through a guest that stalls (its VM process stopped for 15 s) instead of being turned away, a port Docker chooses being free on the Mac, and connections opening
   quickly while two Kubernetes clusters, databases and Rosetta programs keep the guest busy
   (`connections_stay_quick_under_load`, about five minutes and 20 GiB; it writes what it
   measured to `target/load-report.txt`, and `CONTENA_ENGINE`, `CONTENA_VMM` and

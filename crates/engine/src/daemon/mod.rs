@@ -444,6 +444,7 @@ async fn stats(guest: &Guest) -> Result<Stats> {
 /// Fails when another engine already runs from this home, or its sockets can't be made. A VM that
 /// doesn't start is not an error here: the engine stays up to say why and to try again.
 pub async fn run(home: Home) -> Result<()> {
+    more_open_files();
     fs::create_dir_all(home.run())?;
     let _lock = only_one(&home)?;
     // Before anything that could wait: a stop must be heard however the start goes.
@@ -486,6 +487,38 @@ pub async fn run(home: Home) -> Result<()> {
     }
     tracing::info!("the engine stopped");
     Ok(())
+}
+
+/// Room for open files, tried from the most down. macOS starts a program with room for 256,
+/// and every connection the engine carries holds a file or two: a test suite's worth of them used
+/// the room up, after which no connection could be taken or handed over.
+const OPEN_FILES: [u64; 3] = [65_536, 24_576, 10_240];
+
+/// Gives the engine, and the VM helper it starts, room for [`OPEN_FILES`].
+fn more_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let limit = getrlimit(Resource::Nofile);
+    let raised = OPEN_FILES.into_iter().any(|wanted| {
+        let wanted = limit.maximum.map_or(wanted, |most| wanted.min(most));
+        limit.current.is_some_and(|current| current >= wanted)
+            || setrlimit(Resource::Nofile, Rlimit { current: Some(wanted), ..limit }).is_ok()
+    });
+    if !raised {
+        tracing::warn!("the engine has room for only {:?} open files", limit.current);
+    }
+}
+
+/// Waits before a listener takes the next connection after `error` refused one. Out of files,
+/// it waits a second for some to close and says so; anything else passes at once. Either way
+/// the listener goes on: one that stopped would leave its socket unanswered until a restart.
+pub(crate) async fn not_taken(error: &std::io::Error) {
+    let out_of_files = matches!(error.raw_os_error(), Some(code) if code == rustix::io::Errno::MFILE.raw_os_error() || code == rustix::io::Errno::NFILE.raw_os_error());
+    if out_of_files {
+        tracing::warn!("a connection waits: the engine has no files left to take it with");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Holds a lock for the life of the process, so two engines never share a home.

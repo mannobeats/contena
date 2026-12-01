@@ -453,10 +453,27 @@ async fn read(link: Arc<Link>, events: Events) {
             Ok(recvmsg(&link.socket, &mut parts, &mut ancillary, RecvFlags::empty())?)
         });
         let count = match received {
-            Ok(message) if message.bytes == 0 => break,
+            Ok(message) if message.bytes == 0 => {
+                tracing::info!("the VM helper closed its end");
+                break;
+            }
             Ok(message) => message.bytes,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // The descriptor that came couldn't be taken, as when the engine has no files left.
+            // Its line comes next without it, and that connection is asked for again.
+            Err(error)
+                if error.raw_os_error() == Some(rustix::io::Errno::MSGSIZE.raw_os_error()) =>
+            {
+                tracing::warn!(
+                    "a connection from the VM helper was lost: the engine has no files left"
+                );
+                continue;
+            }
+            Err(error) => {
+                tracing::error!("the link to the VM helper broke: {error}");
+                break;
+            }
         };
         for message in ancillary.drain() {
             if let RecvAncillaryMessage::ScmRights(received) = message {
@@ -487,9 +504,14 @@ fn handle(link: &Link, events: &Events, message: Message, descriptors: &mut VecD
         return;
     }
     if let Some(id) = message.id {
-        let answer = match message.error {
-            Some(error) => Err(Error::Engine(error)),
-            None => descriptors.pop_front().ok_or(Error::Stopped),
+        let descriptor = message.error.is_none().then(|| descriptors.pop_front()).flatten();
+        let lost = message.error.is_none() && descriptor.is_none();
+        let answer = match (message.error, descriptor) {
+            (Some(error), _) => Err(Error::Engine(error)),
+            (None, Some(descriptor)) => Ok(descriptor),
+            (None, None) => {
+                Err(Error::Engine("The connection the VM helper handed over was lost.".to_owned()))
+            }
         };
         let waiting = link
             .waiting
@@ -498,9 +520,10 @@ fn handle(link: &Link, events: &Events, message: Message, descriptors: &mut VecD
             .as_mut()
             .and_then(|waiting| waiting.remove(&id));
         let taken = waiting.is_some_and(|waiting| waiting.send(answer).is_ok());
-        if !taken {
-            // Whoever asked gave up. The helper still holds the connection, and the guest its
-            // end; releasing it lets both go. Fails only once the helper is gone.
+        if !taken || lost {
+            // Whoever asked gave up, or never got it. The helper still holds the connection,
+            // and the guest its end; releasing it lets both go. Fails only once the helper is
+            // gone.
             let _ = events.released.send(id);
         }
         return;
@@ -584,6 +607,16 @@ mod tests {
         handle(&link, &events, answer(7), &mut VecDeque::from([descriptor()]));
         assert!(answered.await.unwrap().is_ok());
         assert!(releases.try_recv().is_err(), "nothing was released");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_came_without_its_descriptor_is_asked_for_again_and_released() {
+        let (link, (events, mut releases)) = (link(), events());
+        let (answer_to, answered) = oneshot::channel();
+        link.waiting.lock().unwrap().as_mut().unwrap().insert(7, answer_to);
+        handle(&link, &events, answer(7), &mut VecDeque::new());
+        assert!(matches!(answered.await.unwrap(), Err(Error::Engine(_))), "not one to ask again");
+        assert_eq!(releases.try_recv().ok(), Some(7));
     }
 
     #[tokio::test]

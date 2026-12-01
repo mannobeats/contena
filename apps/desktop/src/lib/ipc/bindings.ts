@@ -793,7 +793,10 @@ export type EnginePhase =
 
 export type EngineStatus = {
 	phase: EnginePhase,
-	/**  Why the engine is `Broken`, in its own words. */
+	/**
+	 *  Why the engine is `Broken`, in its own words. While it runs, something that went wrong
+	 *  as it started without stopping it, such as a data disk that couldn't grow.
+	 */
 	problem: string | null,
 	vm: Vm | null,
 	kubernetes: ClusterState,

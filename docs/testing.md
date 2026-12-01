@@ -9,7 +9,8 @@
 - **The engine, end to end**: `crates/engine/tests/engine.rs` boots a real VM and drives it with
   the `docker` command: containers, the Mac's folders, published ports, reaching the Mac by
   name, the SSH agent, changes to the Mac's files as containers see and hear of them, sleeping
-  and waking, and that nothing written is lost over a stop. `crates/machines/tests/machines.rs` makes real
+  and waking, that nothing written is lost over a stop, a data disk that grows with what is on
+  it, and a stop that ends however stuck the engine or its helper is. `crates/machines/tests/machines.rs` makes real
   machines of every distribution. Both are ignored by default and need what
   `scripts/build-engine.sh`, `scripts/build-guest.sh` and `scripts/fetch-tools.sh` build; run
   them before changing the engine, the agent, the guest or the VM helper. A bug in any of those

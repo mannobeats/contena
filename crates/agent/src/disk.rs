@@ -29,6 +29,24 @@ impl Superblock {
     }
 }
 
+/// Whether `filesystem` should be grown to fill its disk of `disk_bytes`. A disk whose size
+/// can't be read (zero) is never grown.
+#[must_use]
+pub const fn needs_growing(filesystem: Superblock, disk_bytes: u64) -> bool {
+    filesystem.bytes < disk_bytes
+}
+
+/// What the engine is told when the filesystem couldn't grow: the guest still boots, with the
+/// space it had, and the user learns why the disk isn't the size they set.
+#[must_use]
+pub fn not_grown(filesystem: Superblock, disk_bytes: u64, error: &str) -> String {
+    format!(
+        "The data disk couldn't grow to {} GB and stays at {} GB: {error}",
+        disk_bytes >> 30,
+        filesystem.bytes >> 30
+    )
+}
+
 fn u32_at(block: &[u8], offset: usize) -> Option<u32> {
     block.get(offset..offset + 4)?.try_into().ok().map(u32::from_le_bytes)
 }
@@ -64,6 +82,32 @@ mod tests {
     fn reads_the_size_of_a_filesystem() {
         let found = Superblock::read(&header(26_214_400, 2, false)).unwrap();
         assert_eq!(found.bytes, 100 << 30);
+    }
+
+    #[test]
+    fn grows_a_filesystem_smaller_than_its_disk() {
+        let filesystem = Superblock { bytes: 100 << 30 };
+        assert!(needs_growing(filesystem, 156 << 30));
+    }
+
+    #[test]
+    fn leaves_a_filesystem_that_fills_its_disk() {
+        let filesystem = Superblock { bytes: 100 << 30 };
+        assert!(!needs_growing(filesystem, 100 << 30));
+    }
+
+    #[test]
+    fn never_grows_when_the_disk_size_is_unknown() {
+        assert!(!needs_growing(Superblock { bytes: 100 << 30 }, 0));
+    }
+
+    #[test]
+    fn says_what_size_the_disk_stays_at_and_why() {
+        let said = not_grown(Superblock { bytes: 100 << 30 }, 156 << 30, "resize2fs failed");
+        assert_eq!(
+            said,
+            "The data disk couldn't grow to 156 GB and stays at 100 GB: resize2fs failed"
+        );
     }
 
     #[test]

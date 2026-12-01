@@ -1,7 +1,8 @@
-import { IconDeviceLaptop } from "@tabler/icons-react";
+import { IconAlertTriangle, IconDeviceLaptop } from "@tabler/icons-react";
 
 import { formatMemory, plural } from "@/lib/format";
 import type { EngineConfig } from "@/lib/ipc/bindings";
+import { Banner } from "@/ui/banner";
 import { Slider } from "@/ui/slider";
 import { Switch } from "@/ui/switch";
 
@@ -108,6 +109,13 @@ export function EnginePane() {
   }
   return (
     <>
+      {/* Something went wrong as the engine started that didn't stop it, as a disk that
+          couldn't grow; a stopped or broken engine says why where it is started. */}
+      {status.phase === "running" && status.problem ? (
+        <Banner tone="warn" icon={<IconAlertTriangle aria-hidden />} className="mb-3.5">
+          {status.problem}
+        </Banner>
+      ) : null}
       <Resources config={config} update={update} savedDisk={status.config.diskGib} />
       <VirtualMachine config={config} update={update} />
       <EngineChanges />

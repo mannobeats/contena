@@ -12,7 +12,9 @@ mod memory;
 mod ports;
 mod proxy;
 mod reach;
+mod retry;
 mod server;
+mod stopping;
 mod vmm;
 
 use std::fs;
@@ -22,12 +24,12 @@ use std::time::{Duration, Instant};
 
 use contena_proto::{EngineCall, Stats};
 use tokio::net::UnixListener;
-use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
 use self::guest::{Guest, Paths};
 use self::ports::Ports;
 use self::proxy::Use;
+use self::retry::Retry;
 use crate::api::{ClusterState, MemoryUse, Phase, Status, Vm};
 use crate::config::EngineConfig;
 use crate::error::{Error, Result};
@@ -39,6 +41,12 @@ const TICK: Duration = Duration::from_secs(2);
 const CLOCK_SLACK_MILLIS: u64 = 1000;
 /// Docker gets this long to stop its containers before the power is cut.
 const SHUTDOWN_PATIENCE: Duration = Duration::from_secs(45);
+/// How long the agent gets to answer a call the engine can't do without, such as a shutdown.
+/// It answers in milliseconds while the guest is well.
+const AGENT_PATIENCE: Duration = Duration::from_secs(10);
+/// The longest a stop takes: the agent asked, Docker's patience, the power cut and its wait.
+/// Past it the VM helper is killed, and the guest with it.
+pub(crate) const STOP_PATIENCE: Duration = Duration::from_secs(70);
 
 fn unix_millis() -> u64 {
     std::time::SystemTime::now()
@@ -106,6 +114,8 @@ pub(crate) struct Engine {
     kubernetes_port: Mutex<Option<contena_proto::Port>>,
     /// Held while the cluster starts, stops or resets, so those happen one at a time.
     changing_kubernetes: tokio::sync::Mutex<()>,
+    /// When a VM that didn't start may be booted again.
+    retry: Mutex<Retry>,
 }
 
 impl Engine {
@@ -121,6 +131,7 @@ impl Engine {
             kubernetes: Mutex::new(ClusterState::Off),
             kubernetes_port: Mutex::new(None),
             changing_kubernetes: tokio::sync::Mutex::new(()),
+            retry: Mutex::new(Retry::default()),
         })
     }
 
@@ -144,8 +155,19 @@ impl Engine {
         Hold(Arc::clone(self))
     }
 
-    /// The running guest, booting the VM first when it is off.
+    /// The running guest, booting the VM first when it is off. After a boot that failed, the
+    /// next waits a while (see [`retry`]); until then this fails at once with the same reason.
     pub(crate) async fn wake(self: &Arc<Self>) -> Result<Arc<Guest>> {
+        self.boot(false).await
+    }
+
+    /// As [`Self::wake`], but boots at once however recently a boot failed: for someone who
+    /// asked for a start.
+    pub(crate) async fn start(self: &Arc<Self>) -> Result<Arc<Guest>> {
+        self.boot(true).await
+    }
+
+    async fn boot(self: &Arc<Self>, now: bool) -> Result<Arc<Guest>> {
         let mut guest = self.guest.lock().await;
         if let Some(guest) = guest.as_ref() {
             return Ok(Arc::clone(guest));
@@ -153,12 +175,22 @@ impl Engine {
         if self.phase.borrow().0 == Phase::Stopped {
             return Err(Error::Stopped);
         }
+        if !now {
+            let retry = self.retry.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(reason) = retry.too_soon(Instant::now()) {
+                return Err(Error::Engine(reason.to_owned()));
+            }
+        }
         self.set(Phase::Starting, None);
         let config = EngineConfig::load(&self.paths.home.config_file())?.unwrap_or_default();
         let started = Instant::now();
         match guest::boot(&self.paths, &config, &self.ports).await {
             Ok(booted) => {
                 tracing::info!(kernel = booted.kernel, "the VM started in {:?}", started.elapsed());
+                if let Some(problem) = &booted.problem {
+                    tracing::warn!("the VM started with a problem: {problem}");
+                }
+                self.retry.lock().unwrap_or_else(PoisonError::into_inner).started();
                 let booted = Arc::new(booted);
                 let ceiling = config.memory_bytes();
                 *self.memory.lock().unwrap_or_else(PoisonError::into_inner) = Some(MemoryUse {
@@ -168,7 +200,7 @@ impl Engine {
                 });
                 *guest = Some(Arc::clone(&booted));
                 self.activity.touch();
-                self.set(Phase::Running, None);
+                self.set(Phase::Running, booted.problem.clone());
                 if config.kubernetes.enabled {
                     let (engine, guest) = (Arc::clone(self), Arc::clone(&booted));
                     let version = config.kubernetes.version.clone();
@@ -180,7 +212,12 @@ impl Engine {
                 Ok(booted)
             }
             Err(error) => {
-                tracing::error!("the VM didn't start: {error}");
+                let wait = self
+                    .retry
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .failed(Instant::now(), error.to_string());
+                tracing::error!("the VM didn't start: {error} (not tried again for {wait:?})");
                 self.set(Phase::Failed, Some(error.to_string()));
                 Err(error)
             }
@@ -194,7 +231,7 @@ impl Engine {
         let idle = Duration::from_secs(u64::from(config.idle_seconds));
         let mut allowed = ceiling;
         // A guest that just booted holds no file cache worth keeping: size it in one step.
-        if let Ok(stats) = guest.agent.call::<_, Stats>(&EngineCall::Stats).await {
+        if let Ok(stats) = stats(&guest).await {
             let fitted = memory::settled(&stats, ceiling);
             if guest.vmm.balloon(fitted).await.is_ok() {
                 allowed = fitted;
@@ -205,9 +242,7 @@ impl Engine {
                 () = tokio::time::sleep(TICK) => {}
                 reason = guest.vmm.off() => return self.lost(&guest, reason).await,
             }
-            let Ok(stats) = guest.agent.call::<_, Stats>(&EngineCall::Stats).await else {
-                continue;
-            };
+            let Ok(stats) = stats(&guest).await else { continue };
             // The guest's clock stands still while the Mac sleeps.
             let unix_millis = unix_millis();
             if unix_millis.abs_diff(stats.unix_millis) > CLOCK_SLACK_MILLIS {
@@ -239,7 +274,7 @@ impl Engine {
 
     /// Starts the cluster with the saved settings and makes it `kubectl`'s current one.
     pub(crate) async fn start_kubernetes(self: &Arc<Self>) -> Result<()> {
-        let guest = self.wake().await?;
+        let guest = self.start().await?;
         let config = EngineConfig::load(&self.paths.home.config_file())?.unwrap_or_default();
         self.run_kubernetes(&guest, &config.kubernetes.version, true).await
     }
@@ -275,7 +310,7 @@ impl Engine {
     }
 
     pub(crate) async fn reset_kubernetes(self: &Arc<Self>) -> Result<()> {
-        let guest = self.wake().await?;
+        let guest = self.start().await?;
         kube::forget(&guest).await?;
         let config = EngineConfig::load(&self.paths.home.config_file())?.unwrap_or_default();
         self.run_kubernetes(&guest, &config.kubernetes.version, false).await
@@ -309,11 +344,18 @@ impl Engine {
 
     /// Stops Docker and its containers, turns the VM off and ends in `phase`.
     async fn power_down(&self, phase: Phase) {
-        let mut guest = self.guest.lock().await;
+        // A boot in progress holds the guest until it ends.
+        let mut guest =
+            noting_a_wait("turning the VM off, waiting for a start in progress", self.guest.lock())
+                .await;
         if let Some(guest) = guest.take() {
             self.ports.clear();
             self.set_kubernetes(ClusterState::Off);
-            let asked = guest.agent.call::<_, ()>(&EngineCall::Shutdown).await.is_ok();
+            let shutdown = guest.agent.call::<_, ()>(&EngineCall::Shutdown);
+            let asked = matches!(tokio::time::timeout(AGENT_PATIENCE, shutdown).await, Ok(Ok(())));
+            if !asked {
+                tracing::warn!("the agent didn't take the shutdown");
+            }
             let off = tokio::time::timeout(SHUTDOWN_PATIENCE, guest.vmm.off());
             if !asked || off.await.is_err() {
                 tracing::warn!("the guest didn't shut down; cutting its power");
@@ -324,14 +366,50 @@ impl Engine {
         self.set(phase, None);
     }
 
+    /// Stops the VM, within [`STOP_PATIENCE`]: one that takes longer is killed.
     pub(crate) async fn stop(&self) {
         self.set(Phase::Stopping, None);
-        self.power_down(Phase::Stopped).await;
+        if tokio::time::timeout(STOP_PATIENCE, self.power_down(Phase::Stopped)).await.is_err() {
+            tracing::error!("the VM didn't stop within {STOP_PATIENCE:?}; killing it");
+            vmm::kill_all();
+            self.set(Phase::Stopped, None);
+        }
     }
 
     fn set(&self, phase: Phase, problem: Option<String>) {
         self.phase.send_replace((phase, problem));
     }
+}
+
+/// How long a step may take before the log says it is still waiting. Every step that can wait
+/// on the guest, its helper or a lock goes through [`noting_a_wait`], so an engine that stops
+/// answering says where it waits.
+const SLOW: Duration = Duration::from_secs(10);
+
+/// Waits for `step`, and says in the log when it has taken [`SLOW`] and, if it ever ends, how
+/// long it took.
+pub(crate) async fn noting_a_wait<T>(what: &str, step: impl Future<Output = T>) -> T {
+    let mut step = std::pin::pin!(step);
+    tokio::select! {
+        done = &mut step => return done,
+        () = tokio::time::sleep(SLOW) => {}
+    }
+    tracing::warn!("{what} has taken {SLOW:?} so far");
+    let waited = Instant::now();
+    let done = step.await;
+    tracing::warn!("{what} took {:?}", SLOW + waited.elapsed());
+    done
+}
+
+/// The guest's figures, or an error when the agent doesn't answer in time: the engine looks
+/// again at its next tick rather than wait on a guest that may never answer.
+async fn stats(guest: &Guest) -> Result<Stats> {
+    let asked = guest.agent.call::<_, Stats>(&EngineCall::Stats);
+    let Ok(answered) = tokio::time::timeout(AGENT_PATIENCE, asked).await else {
+        tracing::warn!("the agent didn't send its figures within {AGENT_PATIENCE:?}");
+        return Err(Error::Engine("The guest didn't answer.".to_owned()));
+    };
+    Ok(answered?)
 }
 
 /// Runs the engine until it is asked to stop, by a client or a signal.
@@ -342,6 +420,9 @@ impl Engine {
 pub async fn run(home: Home) -> Result<()> {
     fs::create_dir_all(home.run())?;
     let _lock = only_one(&home)?;
+    // Before anything that could wait: a stop must be heard however the start goes.
+    let mut asked_to_stop = stopping::on_signals()?;
+    stopping::watch_the_runtime();
     let paths = Paths::locate(home.clone())?;
     let docker = listen(&home.docker_socket())?;
     let watchers = listen(&home.docker_watch_socket())?;
@@ -354,14 +435,19 @@ pub async fn run(home: Home) -> Result<()> {
     tokio::spawn(proxy::serve(inside, Arc::clone(&engine), Use::Inside));
     tokio::spawn(server::serve(clients, Arc::clone(&engine), stopped));
     // A failed first boot stays as the engine's status; the next start or `docker` call retries.
-    let _ = engine.wake().await;
+    tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move {
+            let _ = engine.start().await;
+        }
+    });
 
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
     tokio::select! {
         _ = stop.recv() => {}
-        _ = terminate.recv() => engine.stop().await,
-        _ = interrupt.recv() => engine.stop().await,
+        Some(signal) = asked_to_stop.recv() => {
+            tracing::info!("{signal} received: stopping the VM and the engine");
+            engine.stop().await;
+        }
     }
     let sockets = [
         home.docker_socket(),
@@ -372,15 +458,20 @@ pub async fn run(home: Home) -> Result<()> {
     for socket in sockets {
         let _ = fs::remove_file(socket);
     }
+    tracing::info!("the engine stopped");
     Ok(())
 }
 
 /// Holds a lock for the life of the process, so two engines never share a home.
-fn only_one(home: &Home) -> Result<fs::File> {
-    let lock =
-        fs::OpenOptions::new().create(true).append(true).open(home.run().join("engine.lock"))?;
+/// The lock file holds the engine's process ID, for a client that has to end an engine that
+/// stopped answering.
+pub(crate) fn only_one(home: &Home) -> Result<fs::File> {
+    let mut lock =
+        fs::OpenOptions::new().create(true).write(true).truncate(false).open(home.engine_lock())?;
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| Error::Engine("The engine is already running.".to_owned()))?;
+    lock.set_len(0)?;
+    std::io::Write::write_all(&mut lock, std::process::id().to_string().as_bytes())?;
     Ok(lock)
 }
 

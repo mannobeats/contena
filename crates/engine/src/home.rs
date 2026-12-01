@@ -66,6 +66,12 @@ impl Home {
         self.run().join("inside.sock")
     }
 
+    /// Held by the running engine, so there is one at a time, and holding its process ID.
+    #[must_use]
+    pub fn engine_lock(&self) -> PathBuf {
+        self.run().join("engine.lock")
+    }
+
     /// Where the app and `cx` talk to the engine itself.
     #[must_use]
     pub fn engine_socket(&self) -> PathBuf {

@@ -178,6 +178,6 @@ impl Agent {
             shares.chain(boot.aliases.iter().map(|alias| alias.path.clone())).collect();
         tokio::spawn(watching::follow(self.engine.clone(), Arc::clone(&shares)));
         let _ = self.shares.set(shares);
-        Ok(Booted { kernel: system::kernel() })
+        Ok(Booted { kernel: system::kernel(), problem: std::env::var(crate::DISK_PROBLEM).ok() })
     }
 }

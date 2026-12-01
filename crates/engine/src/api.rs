@@ -13,7 +13,7 @@ pub enum Phase {
     Asleep,
     Stopping,
     /// The VM didn't start or stopped by itself; [`Status::problem`] says why. Starting again
-    /// retries.
+    /// retries; a `docker` command does too, though less often after each failure in a row.
     Failed,
 }
 
@@ -21,6 +21,8 @@ pub enum Phase {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub phase: Phase,
+    /// Why the VM didn't start or stopped, while [`Phase::Failed`]. While it runs, something
+    /// that went wrong as it started without stopping it, such as a data disk that couldn't grow.
     pub problem: Option<String>,
     /// The VM, while it runs.
     pub vm: Option<Vm>,

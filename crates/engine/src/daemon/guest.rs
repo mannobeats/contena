@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::changes::Watching;
+use super::noting_a_wait;
 use super::ports::Ports;
 use super::reach;
 use super::vmm::{Connection, Disk, Machine, Share, Vmm};
@@ -34,6 +35,11 @@ const ALIASES: [(&str, &str); 2] =
     [("/var/folders", "/private/var/folders"), ("/tmp", "/private/tmp")];
 const CONSOLE_KEPT: u64 = 4 << 20;
 const ANSWER_PATIENCE: Duration = Duration::from_secs(15);
+/// How long the guest gets from the agent's first answer until Docker answers. It takes about a
+/// second; a guest that takes this long won't finish.
+const BOOT_PATIENCE: Duration = Duration::from_mins(2);
+/// How much of the end of the console is read for the guest's last words.
+const LAST_WORDS_READ: u64 = 64 << 10;
 /// How long a guest gets to power off after its agent ended.
 const POWER_OFF_PATIENCE: Duration = Duration::from_secs(30);
 
@@ -85,6 +91,8 @@ pub(crate) struct Guest {
     pub(crate) agent: Caller,
     pub(crate) cpus: u16,
     pub(crate) kernel: String,
+    /// What went wrong as it started without stopping it, for the user.
+    pub(crate) problem: Option<String>,
     /// What serves the guest for as long as it runs: its calls, and the connections it opens.
     serving: Vec<JoinHandle<()>>,
 }
@@ -103,7 +111,10 @@ pub(crate) async fn boot(
     config: &EngineConfig,
     ports: &Arc<Ports>,
 ) -> Result<Guest> {
-    let vmm = Arc::new(Vmm::start(&paths.helper, &machine(paths, config)?, &paths.home.run())?);
+    let machine = machine(paths, config)?;
+    // What this boot writes to the console starts here; what is before is earlier boots'.
+    let console_from = fs::metadata(paths.console()).map_or(0, |console| console.len());
+    let vmm = Arc::new(Vmm::start(&paths.helper, &machine, &paths.home.run())?);
     let started = async {
         vmm.on().await?;
         let (reader, writer) = tokio::io::split(control(&vmm).await?);
@@ -118,20 +129,76 @@ pub(crate) async fn boot(
             agent,
             cpus: config.cpus,
             kernel: String::new(),
+            problem: None,
             serving,
         };
-        let booted: Booted = guest.agent.call(&EngineCall::Boot(settings(config))).await?;
+        let boot = EngineCall::Boot(settings(config));
+        let asked = guest.agent.call::<_, Booted>(&boot);
+        let booted = tokio::time::timeout(BOOT_PATIENCE, asked).await.map_err(|_| {
+            Error::Engine(format!(
+                "The guest didn't finish starting within {} seconds.",
+                BOOT_PATIENCE.as_secs()
+            ))
+        })??;
         guest.kernel = booted.kernel;
+        guest.problem = booted.problem;
         Ok::<_, Error>(guest)
     };
+    let failed = |what: String| {
+        let what = if what.ends_with('.') { what } else { format!("{what}.") };
+        let console = paths.console();
+        let said = last_words(&console, console_from)
+            .map(|line| format!(" The guest's last words: \u{201c}{line}\u{201d}"))
+            .unwrap_or_default();
+        Error::Engine(format!("{what}{said} Its console is in {}.", console.display()))
+    };
     tokio::select! {
-        started = started => started,
-        reason = vmm.off() => Err(Error::Engine(format!(
-            "The VM stopped while starting{}. Its console is in {}.",
+        started = started => started.map_err(|error| match error {
+            Error::Engine(what) => failed(what),
+            other => other,
+        }),
+        reason = vmm.off() => Err(failed(format!(
+            "The VM stopped while starting{}.",
             reason.map(|reason| format!(": {reason}")).unwrap_or_default(),
-            paths.console().display()
         ))),
     }
+}
+
+/// The last line the guest wrote to its console since `from`: the agent's own when it said
+/// anything, since that is the one that says why it stopped.
+fn last_words(console: &Path, from: u64) -> Option<String> {
+    let mut file = fs::File::open(console).ok()?;
+    let length = file.metadata().ok()?.len();
+    let from = from.max(length.saturating_sub(LAST_WORDS_READ));
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(from)).ok()?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail).ok()?;
+    last_line(&String::from_utf8_lossy(&tail))
+}
+
+fn last_line(console: &str) -> Option<String> {
+    let lines: Vec<String> = console
+        .lines()
+        .map(|line| without_colors(line).trim().to_owned())
+        .filter(|line| !line.is_empty())
+        .collect();
+    let agent = lines.iter().rev().find_map(|line| line.strip_prefix("agent: "));
+    agent.or_else(|| lines.last().map(String::as_str)).map(str::to_owned)
+}
+
+/// The text of a line without the terminal's color codes, which Docker's log lines carry.
+fn without_colors(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    let mut characters = line.chars();
+    while let Some(character) = characters.next() {
+        if character == '\u{1b}' {
+            // An escape sequence ends with its first letter.
+            characters.by_ref().find(char::is_ascii_alphabetic);
+        } else {
+            text.push(character);
+        }
+    }
+    text
 }
 
 fn machine(paths: &Paths, config: &EngineConfig) -> Result<Machine> {
@@ -237,6 +304,8 @@ async fn answer(
     vmm: Arc<Vmm>,
     watching: Watching,
 ) {
+    // One at a time: while a call waits here, the agent's next ones queue, and once the queue
+    // is full the engine stops reading what the agent says, its answers included.
     while let Some(incoming) = calls.recv().await {
         let (call, answer) = incoming.split();
         let done = match call {
@@ -245,9 +314,11 @@ async fn answer(
                 ports.unpublish(&port);
                 Ok(())
             }
-            AgentCall::Watch(folders) => watching.set(&folders).await,
+            AgentCall::Watch(folders) => {
+                noting_a_wait("watching the Mac's folders", watching.set(&folders)).await
+            }
         };
-        answer.send(done).await;
+        noting_a_wait("answering the agent", answer.send(done)).await;
     }
     drop(watching);
     if tokio::time::timeout(POWER_OFF_PATIENCE, vmm.off()).await.is_err() {
@@ -281,6 +352,43 @@ mod tests {
         assert_eq!(fs::metadata(&disk).unwrap().len(), 4 << 20);
         grow(&disk, 8 << 20).unwrap();
         assert_eq!(fs::metadata(&disk).unwrap().len(), 8 << 20);
+    }
+
+    #[test]
+    fn the_guests_last_words_are_the_agents_last_line() {
+        let console = "\u{1b}[36mINFO\u{1b}[0m[2026-12-01T04:34:49Z] cleaning up dead shim\n\
+            agent: can't go on: run resize2fs: No such file or directory (os error 2)\n\
+            reboot: Power down\n\n";
+        assert_eq!(
+            last_line(console).as_deref(),
+            Some("can't go on: run resize2fs: No such file or directory (os error 2)")
+        );
+    }
+
+    #[test]
+    fn without_the_agent_the_last_line_is_said_without_its_colors() {
+        let console = "booting\n\u{1b}[31mERRO\u{1b}[0m[2026-12-01T04:34:41Z] copy stream failed\n";
+        assert_eq!(
+            last_line(console).as_deref(),
+            Some("ERRO[2026-12-01T04:34:41Z] copy stream failed")
+        );
+    }
+
+    #[test]
+    fn a_silent_console_has_no_last_words() {
+        assert_eq!(last_line("\n  \n"), None);
+    }
+
+    #[test]
+    fn only_what_this_boot_wrote_counts() {
+        let folder = tempfile::tempdir().unwrap();
+        let console = folder.path().join("console.log");
+        fs::write(&console, "agent: an earlier boot's words\n").unwrap();
+        let from = fs::metadata(&console).unwrap().len();
+        assert_eq!(last_words(&console, from), None);
+        let mut file = fs::OpenOptions::new().append(true).open(&console).unwrap();
+        std::io::Write::write_all(&mut file, b"agent: this boot's words\n").unwrap();
+        assert_eq!(last_words(&console, from).as_deref(), Some("this boot's words"));
     }
 
     #[test]

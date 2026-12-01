@@ -6,7 +6,7 @@ use std::io::Read;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::Command;
 
-use contena_agent::disk::{HEADER_LEN, Superblock};
+use contena_agent::disk::{self, HEADER_LEN, Superblock};
 use rustix::mount::{
     MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, unmount,
 };
@@ -31,16 +31,17 @@ pub(crate) fn run() -> ! {
 fn start() -> Result<()> {
     writable_root()?;
     system_mounts()?;
-    data_disk()?;
+    let disk_problem = data_disk()?;
     // Linux keeps written data in memory for up to thirty seconds before it goes to disk. If the
     // VM loses power in that time, files written just before come back empty. Five seconds keeps
     // that window small; the Mac's own cache makes the extra writes cheap.
     fs::write("/proc/sys/vm/dirty_expire_centisecs", "500").doing("set how long data may wait")?;
-    let agent = Command::new("/proc/self/exe")
-        .arg("serve")
-        .env("PATH", crate::PATH)
-        .spawn()
-        .doing("start the agent")?;
+    let mut agent = Command::new("/proc/self/exe");
+    agent.arg("serve").env("PATH", crate::PATH);
+    if let Some(problem) = disk_problem {
+        agent.env(crate::DISK_PROBLEM, problem);
+    }
+    let agent = agent.spawn().doing("start the agent")?;
     let agent = i32::try_from(agent.id()).ok().and_then(Pid::from_raw);
     // Every process whose parent dies becomes a child of process 1, which must collect it.
     loop {
@@ -123,7 +124,10 @@ fn tmpfs(at: &str, options: &CStr) -> Result<()> {
 
 /// Formats the data disk the first time, grows its filesystem when the disk was made larger, and
 /// mounts it. `discard` hands the space of deleted files back to the Mac as they are deleted.
-fn data_disk() -> Result<()> {
+///
+/// A filesystem that can't grow is no reason to stop: the guest starts with the space it had,
+/// and what went wrong comes back for the engine to report.
+fn data_disk() -> Result<Option<String>> {
     let mut header = [0; HEADER_LEN];
     fs::File::open(DATA_DISK)
         .and_then(|mut disk| disk.read_exact(&mut header))
@@ -135,10 +139,16 @@ fn data_disk() -> Result<()> {
     }
     mount(DATA_DISK, DATA, "ext4", MountFlags::NOATIME, c"discard").doing("mount the data disk")?;
     fs::set_permissions(DATA, fs::Permissions::from_mode(0o755)).doing("open the data disk")?;
-    if found.is_some_and(|filesystem| filesystem.bytes < disk_bytes()) {
-        tool("resize2fs", &[DATA_DISK])?;
-    }
-    Ok(())
+    let disk_bytes = disk_bytes();
+    let Some(filesystem) = found.filter(|&found| disk::needs_growing(found, disk_bytes)) else {
+        return Ok(None);
+    };
+    // Mounted, the kernel grows the filesystem in place: nothing needs checking first.
+    Ok(tool("resize2fs", &[DATA_DISK]).err().map(|error| {
+        let problem = disk::not_grown(filesystem, disk_bytes, &error.to_string());
+        log(&problem);
+        problem
+    }))
 }
 
 /// The data disk's size, or zero when it can't be read, which never asks for a resize.

@@ -35,6 +35,25 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 
+/// How long the helper gets to take a request, and to hand over a connection. It answers in
+/// milliseconds; one that takes this long is stuck, and waiting on would stall whoever asked.
+const HELPER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The helpers this engine started that still run, by process ID, so an engine that must end
+/// at once can take their VMs down with it.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Kills every helper still running, and so its VM. For an engine that must end now: the guest
+/// gets no chance to write its disk out.
+pub(crate) fn kill_all() {
+    for pid in RUNNING.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+        let pid = i32::try_from(pid).ok().and_then(rustix::process::Pid::from_raw);
+        if let Some(pid) = pid {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 /// The VM the helper is asked to run.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -196,6 +215,8 @@ impl Vmm {
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| Error::Engine(format!("The VM helper didn't start: {error}")))?;
+        let pid = child.id();
+        RUNNING.lock().unwrap_or_else(PoisonError::into_inner).extend(pid);
         let link = Arc::new(Link {
             socket: UnixStream::from_std(ours)?,
             writing: tokio::sync::Mutex::new(()),
@@ -211,6 +232,10 @@ impl Vmm {
         let reading = tokio::spawn(read(Arc::clone(&link), events));
         let exiting = tokio::spawn(async move {
             let status = child.wait().await;
+            RUNNING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|&running| Some(running) != pid);
             // The helper says why it stops before it exits; this only speaks when it couldn't.
             set_power.send_if_modified(|power| {
                 let already_off = matches!(power, Power::Off(_));
@@ -280,9 +305,27 @@ impl Vmm {
             Some(waiting) => waiting.insert(id, answer),
             None => return Err(Error::Stopped),
         };
-        self.link.send(&Request::Connect { id, port }).await?;
-        let descriptor = answered.await.map_err(|_| Error::Stopped)??;
-        Ok(Connection::new(descriptor, id, self.released.clone())?)
+        let asked = async {
+            self.link.send(&Request::Connect { id, port }).await?;
+            answered.await.map_err(|_| Error::Stopped)?
+        };
+        let Ok(descriptor) = tokio::time::timeout(HELPER_PATIENCE, asked).await else {
+            self.link
+                .waiting
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_mut()
+                .map(|waiting| waiting.remove(&id));
+            tracing::warn!(
+                port,
+                "the VM helper didn't hand over a connection within {HELPER_PATIENCE:?}"
+            );
+            return Err(Error::Engine(format!(
+                "The VM helper didn't open a connection to the guest within {} seconds.",
+                HELPER_PATIENCE.as_secs()
+            )));
+        };
+        Ok(Connection::new(descriptor?, id, self.released.clone())?)
     }
 
     /// Asks the guest to run in `bytes` of memory.
@@ -297,7 +340,17 @@ impl Vmm {
 }
 
 impl Link {
+    /// Hands the helper a request. A helper that stops reading them fills the socket between
+    /// the two; after [`HELPER_PATIENCE`] the request fails rather than wait for it forever.
     async fn send(&self, request: &Request) -> Result<()> {
+        let sent = tokio::time::timeout(HELPER_PATIENCE, self.write(request)).await;
+        sent.unwrap_or_else(|_| {
+            tracing::warn!("the VM helper hasn't read a request in {HELPER_PATIENCE:?}");
+            Err(Error::Engine("The VM helper stopped answering.".to_owned()))
+        })
+    }
+
+    async fn write(&self, request: &Request) -> Result<()> {
         let mut line = serde_json::to_vec(request)?;
         line.push(b'\n');
         let _writing = self.writing.lock().await;

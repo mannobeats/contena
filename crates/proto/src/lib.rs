@@ -148,6 +148,10 @@ pub struct Alias {
 #[serde(rename_all = "camelCase")]
 pub struct Booted {
     pub kernel: String,
+    /// Something that went wrong as the guest started without stopping it, in a sentence for
+    /// the user, such as a data disk that couldn't grow.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

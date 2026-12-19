@@ -17,7 +17,7 @@
     "fix": "biome check --write . && cargo fmt --all"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
-    "fallow": "3.48.0"
+    "@biomejs/biome": "2.6.11",
+    "fallow": "3.58.0"
   }
 }
